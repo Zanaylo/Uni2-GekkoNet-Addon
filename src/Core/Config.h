@@ -1,13 +1,24 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
-namespace GekkoAddon
+namespace GekkoAddon::Core
 {
 	constexpr const char* kAddonId = "gekkonet";
 	constexpr const char* kConfigSection = "Addon.gekkonet";
+	constexpr const char* kKeyEnabled = "Enabled";
+	constexpr const char* kKeyShowToast = "ShowToast";
+	constexpr const char* kKeyDevUiTest = "DevUiTest";
+
 	constexpr uint32_t kProtocolVersion = 1;
 	constexpr uint32_t kWireMagic = 0x544E4B47u;
+
+	constexpr int kMaxSpectators = 7;
+	constexpr int kMaxGgpoPlayers = 2 + kMaxSpectators;
+	constexpr size_t kInputBytesPerPlayer = 16;
+	constexpr size_t kTotalInputBytes = 32;
+	constexpr uint32_t kStateBufferBytes = 0x80000;
 
 	struct Config
 	{
@@ -15,7 +26,8 @@ namespace GekkoAddon
 		int maxPrediction = 15;
 		int inputDelayOverride = -1;
 		int runahead = 0;
-		bool desyncCheck = true;
+		// UNI2's 512 KB state buffer contains local-only pointers/fields that always differ at frame 0.
+		bool desyncCheck = false;
 		bool smoothPacing = true;
 		int handshakeTimeoutMs = 1500;
 		bool showToast = true;

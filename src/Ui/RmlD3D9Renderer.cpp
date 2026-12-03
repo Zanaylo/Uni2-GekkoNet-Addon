@@ -2,37 +2,37 @@
 
 #include <cstring>
 
-namespace GekkoAddon::Ui
+namespace
 {
-	namespace
+	constexpr DWORD kVertexFvf = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+
+	D3DMATRIX MakeIdentity()
 	{
-		constexpr DWORD kFvf = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1;
-
-		D3DMATRIX MakeIdentity()
-		{
-			D3DMATRIX m = {};
-			m._11 = 1.0f;
-			m._22 = 1.0f;
-			m._33 = 1.0f;
-			m._44 = 1.0f;
-			return m;
-		}
-
-		D3DMATRIX MakeOrtho(float width, float height)
-		{
-			D3DMATRIX m = {};
-			const float invW = width > 0.0f ? (2.0f / width) : 0.0f;
-			const float invH = height > 0.0f ? (2.0f / height) : 0.0f;
-			m._11 = invW;
-			m._22 = -invH;
-			m._33 = 1.0f;
-			m._41 = -1.0f - 0.5f * invW;
-			m._42 = 1.0f + 0.5f * invH;
-			m._44 = 1.0f;
-			return m;
-		}
+		D3DMATRIX m = {};
+		m._11 = 1.0f;
+		m._22 = 1.0f;
+		m._33 = 1.0f;
+		m._44 = 1.0f;
+		return m;
 	}
 
+	D3DMATRIX MakeOrtho(float width, float height)
+	{
+		D3DMATRIX m = {};
+		const float invW = width > 0.0f ? (2.0f / width) : 0.0f;
+		const float invH = height > 0.0f ? (2.0f / height) : 0.0f;
+		m._11 = invW;
+		m._22 = -invH;
+		m._33 = 1.0f;
+		m._41 = -1.0f - 0.5f * invW;
+		m._42 = 1.0f + 0.5f * invH;
+		m._44 = 1.0f;
+		return m;
+	}
+}
+
+namespace GekkoAddon::Ui
+{
 	RmlD3D9Renderer::~RmlD3D9Renderer()
 	{
 		OnDeviceLost();
@@ -40,20 +40,20 @@ namespace GekkoAddon::Ui
 
 	void RmlD3D9Renderer::SetDevice(IDirect3DDevice9* device)
 	{
-		if (m_device != device)
-		{
-			OnDeviceLost();
-			m_device = device;
-		}
+		if (m_device == device)
+			return;
+
+		OnDeviceLost();
+		m_device = device;
 	}
 
 	void RmlD3D9Renderer::OnDeviceLost()
 	{
-		if (m_stateBlock != nullptr)
-		{
-			m_stateBlock->Release();
-			m_stateBlock = nullptr;
-		}
+		if (m_stateBlock == nullptr)
+			return;
+
+		m_stateBlock->Release();
+		m_stateBlock = nullptr;
 	}
 
 	void RmlD3D9Renderer::OnDeviceReset()
@@ -61,42 +61,19 @@ namespace GekkoAddon::Ui
 		// Managed textures survive Reset; state block is recreated lazily in BeginFrame.
 	}
 
-	bool RmlD3D9Renderer::BeginFrame(IDirect3DDevice9* device, int& outWidth, int& outHeight)
+	bool RmlD3D9Renderer::CaptureStateBlock()
 	{
-		if (device == nullptr)
-			return false;
-
-		SetDevice(device);
-
-		D3DVIEWPORT9 vp = {};
-		if (FAILED(m_device->GetViewport(&vp)) || vp.Width == 0 || vp.Height == 0)
-			return false;
-
-		m_viewportWidth = static_cast<int>(vp.Width);
-		m_viewportHeight = static_cast<int>(vp.Height);
-		outWidth = m_viewportWidth;
-		outHeight = m_viewportHeight;
-
 		if (m_stateBlock == nullptr)
-		{
-			if (FAILED(m_device->CreateStateBlock(D3DSBT_ALL, &m_stateBlock)))
-				return false;
-		}
-		else if (FAILED(m_stateBlock->Capture()))
-		{
-			return false;
-		}
+			return SUCCEEDED(m_device->CreateStateBlock(D3DSBT_ALL, &m_stateBlock));
 
-		m_openedScene = SUCCEEDED(m_device->BeginScene());
-		if (!m_openedScene)
-		{
-			m_stateBlock->Apply();
-			return false;
-		}
+		return SUCCEEDED(m_stateBlock->Capture());
+	}
 
+	void RmlD3D9Renderer::ApplyRenderStates()
+	{
 		m_device->SetVertexShader(nullptr);
 		m_device->SetPixelShader(nullptr);
-		m_device->SetFVF(kFvf);
+		m_device->SetFVF(kVertexFvf);
 
 		m_device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
 		m_device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
@@ -136,6 +113,35 @@ namespace GekkoAddon::Ui
 
 		m_hasTransform = false;
 		m_transform = identity;
+	}
+
+	bool RmlD3D9Renderer::BeginFrame(IDirect3DDevice9* device, int& outWidth, int& outHeight)
+	{
+		if (device == nullptr)
+			return false;
+
+		SetDevice(device);
+
+		D3DVIEWPORT9 vp = {};
+		if (FAILED(m_device->GetViewport(&vp)) || vp.Width == 0 || vp.Height == 0)
+			return false;
+
+		m_viewportWidth = static_cast<int>(vp.Width);
+		m_viewportHeight = static_cast<int>(vp.Height);
+		outWidth = m_viewportWidth;
+		outHeight = m_viewportHeight;
+
+		if (!CaptureStateBlock())
+			return false;
+
+		m_openedScene = SUCCEEDED(m_device->BeginScene());
+		if (!m_openedScene)
+		{
+			m_stateBlock->Apply();
+			return false;
+		}
+
+		ApplyRenderStates();
 		m_inFrame = true;
 		return true;
 	}
@@ -162,7 +168,7 @@ namespace GekkoAddon::Ui
 		if (vertices.empty() || indices.empty())
 			return 0;
 
-		auto* geom = new CompiledGeom();
+		auto* const geom = new CompiledGeom();
 		geom->vertices.resize(vertices.size());
 		for (size_t i = 0; i < vertices.size(); ++i)
 		{
@@ -186,20 +192,16 @@ namespace GekkoAddon::Ui
 
 	void RmlD3D9Renderer::ApplyTransform(Rml::Vector2f translation)
 	{
-		if (!m_hasTransform)
-		{
-			D3DMATRIX world = MakeIdentity();
-			world._41 = translation.x;
-			world._42 = translation.y;
-			m_device->SetTransform(D3DTS_WORLD, &world);
-			return;
-		}
-
 		D3DMATRIX t = MakeIdentity();
 		t._41 = translation.x;
 		t._42 = translation.y;
 
-		// Row-vector multiply: world = T * m_transform
+		if (!m_hasTransform)
+		{
+			m_device->SetTransform(D3DTS_WORLD, &t);
+			return;
+		}
+
 		D3DMATRIX world = {};
 		for (int r = 0; r < 4; ++r)
 		{
@@ -212,6 +214,7 @@ namespace GekkoAddon::Ui
 					t.m[r][3] * m_transform.m[3][c];
 			}
 		}
+
 		m_device->SetTransform(D3DTS_WORLD, &world);
 	}
 
@@ -223,25 +226,17 @@ namespace GekkoAddon::Ui
 		if (!m_inFrame || m_device == nullptr || geometry == 0)
 			return;
 
-		const auto* geom = reinterpret_cast<const CompiledGeom*>(geometry);
+		const auto* const geom = reinterpret_cast<const CompiledGeom*>(geometry);
 		if (geom->vertices.empty() || geom->indices.size() < 3)
 			return;
 
 		ApplyTransform(translation);
 
-		auto* tex = reinterpret_cast<IDirect3DTexture9*>(texture);
-		if (tex != nullptr)
-		{
-			m_device->SetTexture(0, tex);
-			m_device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
-			m_device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
-		}
-		else
-		{
-			m_device->SetTexture(0, nullptr);
-			m_device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
-			m_device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
-		}
+		auto* const tex = reinterpret_cast<IDirect3DTexture9*>(texture);
+		const DWORD stageOp = tex != nullptr ? D3DTOP_MODULATE : D3DTOP_SELECTARG2;
+		m_device->SetTexture(0, tex);
+		m_device->SetTextureStageState(0, D3DTSS_COLOROP, stageOp);
+		m_device->SetTextureStageState(0, D3DTSS_ALPHAOP, stageOp);
 
 		m_device->DrawIndexedPrimitiveUP(
 			D3DPT_TRIANGLELIST,
@@ -266,13 +261,13 @@ namespace GekkoAddon::Ui
 
 	Rml::TextureHandle RmlD3D9Renderer::GenerateTexture(
 		Rml::Span<const Rml::byte> source,
-		Rml::Vector2i source_dimensions)
+		Rml::Vector2i sourceDimensions)
 	{
-		if (m_device == nullptr || source_dimensions.x <= 0 || source_dimensions.y <= 0)
+		if (m_device == nullptr || sourceDimensions.x <= 0 || sourceDimensions.y <= 0)
 			return 0;
 
-		const UINT w = static_cast<UINT>(source_dimensions.x);
-		const UINT h = static_cast<UINT>(source_dimensions.y);
+		const UINT w = static_cast<UINT>(sourceDimensions.x);
+		const UINT h = static_cast<UINT>(sourceDimensions.y);
 		if (source.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u)
 			return 0;
 
@@ -287,19 +282,19 @@ namespace GekkoAddon::Ui
 			return 0;
 		}
 
-		const Rml::byte* src = source.data();
-		auto* dstBytes = static_cast<uint8_t*>(locked.pBits);
+		const Rml::byte* const src = source.data();
+		auto* const dstBytes = static_cast<uint8_t*>(locked.pBits);
 		for (UINT y = 0; y < h; ++y)
 		{
-			auto* dstRow = reinterpret_cast<uint32_t*>(dstBytes + y * locked.Pitch);
-			const Rml::byte* srcRow = src + static_cast<size_t>(y) * w * 4u;
+			auto* const dstRow = reinterpret_cast<uint32_t*>(dstBytes + y * locked.Pitch);
+			const Rml::byte* const srcRow = src + static_cast<size_t>(y) * w * 4u;
 			for (UINT x = 0; x < w; ++x)
 			{
-				const Rml::byte r = srcRow[x * 4 + 0];
-				const Rml::byte g = srcRow[x * 4 + 1];
-				const Rml::byte b = srcRow[x * 4 + 2];
-				const Rml::byte a = srcRow[x * 4 + 3];
-				dstRow[x] = D3DCOLOR_ARGB(a, r, g, b);
+				dstRow[x] = D3DCOLOR_ARGB(
+					srcRow[x * 4 + 3],
+					srcRow[x * 4 + 0],
+					srcRow[x * 4 + 1],
+					srcRow[x * 4 + 2]);
 			}
 		}
 
@@ -343,7 +338,7 @@ namespace GekkoAddon::Ui
 
 		m_hasTransform = true;
 		// RmlUi Matrix4f is column-major; transpose into D3D9 row-major.
-		const float* d = transform->data();
+		const float* const d = transform->data();
 		for (int r = 0; r < 4; ++r)
 		{
 			for (int c = 0; c < 4; ++c)

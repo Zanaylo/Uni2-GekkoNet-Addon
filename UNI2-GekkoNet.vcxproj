@@ -55,22 +55,53 @@
   </PropertyGroup>
   <ItemGroup>
     <ClCompile Include="src\AddonMain.cpp" />
-    <ClCompile Include="src\GekkoSessionBackend.cpp" />
-    <ClCompile Include="src\NegotiationProtocol.cpp" />
-    <ClCompile Include="src\SteamTransport.cpp" />
+    <ClCompile Include="src\Core\AddonHost.cpp" />
+    <ClCompile Include="src\Core\ConfigStore.cpp" />
+    <ClCompile Include="src\Core\InputHistory.cpp" />
+    <ClCompile Include="src\Domain\HudState.cpp" />
+    <ClCompile Include="src\Domain\NegotiationProtocol.cpp" />
+    <ClCompile Include="src\Domain\PacingPolicy.cpp" />
+    <ClCompile Include="src\Infra\GameMemory.cpp" />
+    <ClCompile Include="src\Infra\SteamTransport.cpp" />
+    <ClCompile Include="src\Session\GekkoHelpers.cpp" />
+    <ClCompile Include="src\Session\HybridSession.cpp" />
+    <ClCompile Include="src\Session\HybridSpectatorSession.cpp" />
+    <ClCompile Include="src\Session\SessionBackend.cpp" />
     <ClCompile Include="src\Ui\GekkoRmlUi.cpp" />
+    <ClCompile Include="src\Ui\HudView.cpp" />
+    <ClCompile Include="src\Ui\LobbySlotTracker.cpp" />
     <ClCompile Include="src\Ui\RmlD3D9Renderer.cpp" />
     <ClCompile Include="src\Ui\RmlSystemInterface.cpp" />
+    <ClCompile Include="src\Ui\SettingsView.cpp" />
+    <ClCompile Include="tests\UnitTests.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\Addons\AddonApi.h" />
-    <ClInclude Include="src\GekkoAddonConfig.h" />
-    <ClInclude Include="src\GekkoSessionBackend.h" />
-    <ClInclude Include="src\NegotiationProtocol.h" />
-    <ClInclude Include="src\SteamTransport.h" />
+    <ClInclude Include="src\Core\AddonHost.h" />
+    <ClInclude Include="src\Core\Config.h" />
+    <ClInclude Include="src\Core\ConfigStore.h" />
+    <ClInclude Include="src\Core\InputHistory.h" />
+    <ClInclude Include="src\Core\SteamId.h" />
+    <ClInclude Include="src\Domain\HudState.h" />
+    <ClInclude Include="src\Domain\NegotiationProtocol.h" />
+    <ClInclude Include="src\Domain\PacingPolicy.h" />
+    <ClInclude Include="src\Infra\GameMemory.h" />
+    <ClInclude Include="src\Infra\GameOffsets.h" />
+    <ClInclude Include="src\Infra\GgpoAbi.h" />
+    <ClInclude Include="src\Infra\ITransport.h" />
+    <ClInclude Include="src\Infra\SteamTransport.h" />
+    <ClInclude Include="src\Session\GekkoHelpers.h" />
+    <ClInclude Include="src\Session\HybridSession.h" />
+    <ClInclude Include="src\Session\HybridSpectatorSession.h" />
+    <ClInclude Include="src\Session\SessionBackend.h" />
+    <ClInclude Include="src\Session\SessionContext.h" />
     <ClInclude Include="src\Ui\GekkoRmlUi.h" />
+    <ClInclude Include="src\Ui\HudView.h" />
+    <ClInclude Include="src\Ui\LobbySlotTracker.h" />
     <ClInclude Include="src\Ui\RmlD3D9Renderer.h" />
     <ClInclude Include="src\Ui\RmlSystemInterface.h" />
+    <ClInclude Include="src\Ui\RmlTemplates.h" />
+    <ClInclude Include="src\Ui\SettingsView.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="GekkoNet.rc" />

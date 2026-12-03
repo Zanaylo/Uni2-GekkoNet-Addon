@@ -4,11 +4,38 @@
     <Filter Include="Source Files">
       <UniqueIdentifier>{4FC737F1-C7A5-4376-A066-2A32D752A2FF}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Source Files\Core">
+      <UniqueIdentifier>{B1A23C4D-5E6F-4A7B-8C9D-0E1F2A3B4C51}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\Domain">
+      <UniqueIdentifier>{B1A23C4D-5E6F-4A7B-8C9D-0E1F2A3B4C52}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\Infra">
+      <UniqueIdentifier>{B1A23C4D-5E6F-4A7B-8C9D-0E1F2A3B4C53}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\Session">
+      <UniqueIdentifier>{B1A23C4D-5E6F-4A7B-8C9D-0E1F2A3B4C54}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Source Files\Ui">
       <UniqueIdentifier>{7A9D1E3B-4C82-4F55-9D1A-2B6E8C4F3A12}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Source Files\Tests">
+      <UniqueIdentifier>{B1A23C4D-5E6F-4A7B-8C9D-0E1F2A3B4C55}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Header Files">
       <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Core">
+      <UniqueIdentifier>{C2B34D5E-6F70-4B8C-9D0E-1F2A3B4C5D61}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Domain">
+      <UniqueIdentifier>{C2B34D5E-6F70-4B8C-9D0E-1F2A3B4C5D62}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Infra">
+      <UniqueIdentifier>{C2B34D5E-6F70-4B8C-9D0E-1F2A3B4C5D63}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Session">
+      <UniqueIdentifier>{C2B34D5E-6F70-4B8C-9D0E-1F2A3B4C5D64}</UniqueIdentifier>
     </Filter>
     <Filter Include="Header Files\Ui">
       <UniqueIdentifier>{3F8B2C14-6E51-4A92-B7D0-8E1C5A2F6D93}</UniqueIdentifier>
@@ -22,21 +49,52 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\AddonMain.cpp"><Filter>Source Files</Filter></ClCompile>
-    <ClCompile Include="src\GekkoSessionBackend.cpp"><Filter>Source Files</Filter></ClCompile>
-    <ClCompile Include="src\NegotiationProtocol.cpp"><Filter>Source Files</Filter></ClCompile>
-    <ClCompile Include="src\SteamTransport.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\Core\AddonHost.cpp"><Filter>Source Files\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\ConfigStore.cpp"><Filter>Source Files\Core</Filter></ClCompile>
+    <ClCompile Include="src\Core\InputHistory.cpp"><Filter>Source Files\Core</Filter></ClCompile>
+    <ClCompile Include="src\Domain\HudState.cpp"><Filter>Source Files\Domain</Filter></ClCompile>
+    <ClCompile Include="src\Domain\NegotiationProtocol.cpp"><Filter>Source Files\Domain</Filter></ClCompile>
+    <ClCompile Include="src\Domain\PacingPolicy.cpp"><Filter>Source Files\Domain</Filter></ClCompile>
+    <ClCompile Include="src\Infra\GameMemory.cpp"><Filter>Source Files\Infra</Filter></ClCompile>
+    <ClCompile Include="src\Infra\SteamTransport.cpp"><Filter>Source Files\Infra</Filter></ClCompile>
+    <ClCompile Include="src\Session\GekkoHelpers.cpp"><Filter>Source Files\Session</Filter></ClCompile>
+    <ClCompile Include="src\Session\HybridSession.cpp"><Filter>Source Files\Session</Filter></ClCompile>
+    <ClCompile Include="src\Session\HybridSpectatorSession.cpp"><Filter>Source Files\Session</Filter></ClCompile>
+    <ClCompile Include="src\Session\SessionBackend.cpp"><Filter>Source Files\Session</Filter></ClCompile>
     <ClCompile Include="src\Ui\GekkoRmlUi.cpp"><Filter>Source Files\Ui</Filter></ClCompile>
+    <ClCompile Include="src\Ui\HudView.cpp"><Filter>Source Files\Ui</Filter></ClCompile>
+    <ClCompile Include="src\Ui\LobbySlotTracker.cpp"><Filter>Source Files\Ui</Filter></ClCompile>
     <ClCompile Include="src\Ui\RmlD3D9Renderer.cpp"><Filter>Source Files\Ui</Filter></ClCompile>
     <ClCompile Include="src\Ui\RmlSystemInterface.cpp"><Filter>Source Files\Ui</Filter></ClCompile>
+    <ClCompile Include="src\Ui\SettingsView.cpp"><Filter>Source Files\Ui</Filter></ClCompile>
+    <ClCompile Include="tests\UnitTests.cpp"><Filter>Source Files\Tests</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="src\GekkoAddonConfig.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="src\GekkoSessionBackend.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="src\NegotiationProtocol.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="src\SteamTransport.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\Core\AddonHost.h"><Filter>Header Files\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\Config.h"><Filter>Header Files\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\ConfigStore.h"><Filter>Header Files\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\InputHistory.h"><Filter>Header Files\Core</Filter></ClInclude>
+    <ClInclude Include="src\Core\SteamId.h"><Filter>Header Files\Core</Filter></ClInclude>
+    <ClInclude Include="src\Domain\HudState.h"><Filter>Header Files\Domain</Filter></ClInclude>
+    <ClInclude Include="src\Domain\NegotiationProtocol.h"><Filter>Header Files\Domain</Filter></ClInclude>
+    <ClInclude Include="src\Domain\PacingPolicy.h"><Filter>Header Files\Domain</Filter></ClInclude>
+    <ClInclude Include="src\Infra\GameMemory.h"><Filter>Header Files\Infra</Filter></ClInclude>
+    <ClInclude Include="src\Infra\GameOffsets.h"><Filter>Header Files\Infra</Filter></ClInclude>
+    <ClInclude Include="src\Infra\GgpoAbi.h"><Filter>Header Files\Infra</Filter></ClInclude>
+    <ClInclude Include="src\Infra\ITransport.h"><Filter>Header Files\Infra</Filter></ClInclude>
+    <ClInclude Include="src\Infra\SteamTransport.h"><Filter>Header Files\Infra</Filter></ClInclude>
+    <ClInclude Include="src\Session\GekkoHelpers.h"><Filter>Header Files\Session</Filter></ClInclude>
+    <ClInclude Include="src\Session\HybridSession.h"><Filter>Header Files\Session</Filter></ClInclude>
+    <ClInclude Include="src\Session\HybridSpectatorSession.h"><Filter>Header Files\Session</Filter></ClInclude>
+    <ClInclude Include="src\Session\SessionBackend.h"><Filter>Header Files\Session</Filter></ClInclude>
+    <ClInclude Include="src\Session\SessionContext.h"><Filter>Header Files\Session</Filter></ClInclude>
     <ClInclude Include="src\Ui\GekkoRmlUi.h"><Filter>Header Files\Ui</Filter></ClInclude>
+    <ClInclude Include="src\Ui\HudView.h"><Filter>Header Files\Ui</Filter></ClInclude>
+    <ClInclude Include="src\Ui\LobbySlotTracker.h"><Filter>Header Files\Ui</Filter></ClInclude>
     <ClInclude Include="src\Ui\RmlD3D9Renderer.h"><Filter>Header Files\Ui</Filter></ClInclude>
     <ClInclude Include="src\Ui\RmlSystemInterface.h"><Filter>Header Files\Ui</Filter></ClInclude>
+    <ClInclude Include="src\Ui\RmlTemplates.h"><Filter>Header Files\Ui</Filter></ClInclude>
+    <ClInclude Include="src\Ui\SettingsView.h"><Filter>Header Files\Ui</Filter></ClInclude>
     <ClInclude Include="include\Addons\AddonApi.h"><Filter>Header Files\Addons</Filter></ClInclude>
   </ItemGroup>
   <ItemGroup>

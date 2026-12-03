@@ -32,8 +32,8 @@ namespace GekkoAddon::Ui
 
 		void ReleaseGeometry(Rml::CompiledGeometryHandle geometry) override;
 
-		Rml::TextureHandle LoadTexture(Rml::Vector2i& texture_dimensions, const Rml::String& source) override;
-		Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte> source, Rml::Vector2i source_dimensions) override;
+		Rml::TextureHandle LoadTexture(Rml::Vector2i& textureDimensions, const Rml::String& source) override;
+		Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte> source, Rml::Vector2i sourceDimensions) override;
 		void ReleaseTexture(Rml::TextureHandle texture) override;
 
 		void EnableScissorRegion(bool enable) override;
@@ -57,6 +57,8 @@ namespace GekkoAddon::Ui
 			std::vector<uint32_t> indices;
 		};
 
+		bool CaptureStateBlock();
+		void ApplyRenderStates();
 		void ApplyTransform(Rml::Vector2f translation);
 
 		IDirect3DDevice9* m_device = nullptr;

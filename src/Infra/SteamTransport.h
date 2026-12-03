@@ -1,14 +1,10 @@
 #pragma once
 
-#include "NegotiationProtocol.h"
+#include "Infra/ITransport.h"
 
-#include <gekkonet.h>
-
-#include <cstdint>
-
-namespace GekkoAddon
+namespace GekkoAddon::Infra
 {
-	class SteamTransport
+	class SteamTransport final : public ITransport
 	{
 	public:
 		static constexpr int kGgpoChannel = 1;
@@ -17,24 +13,24 @@ namespace GekkoAddon
 		static constexpr const char* kLobbyGekkoKey = "uni2_gekkonet";
 		static constexpr const char* kLobbyModKey = "uni2im";
 
-		bool Initialize();
-		bool IsReady() const { return m_ready; }
+		bool Initialize() override;
+		bool IsReady() const override { return m_ready; }
 
-		void PublishLobbyPresence(uint64_t lobbyId, bool enabled);
-		LobbyPeerKnowledge QueryLobbyPeer(uint64_t lobbyId, uint64_t peerSteamId);
+		void PublishLobbyPresence(uint64_t lobbyId, bool enabled) override;
+		Domain::LobbyPeerKnowledge QueryLobbyPeer(uint64_t lobbyId, uint64_t peerSteamId) override;
 
-		void ClearAllowedPeers();
-		void AddAllowedPeer(uint64_t steamId);
-		bool IsPeerAllowed(uint64_t steamId) const;
+		void ClearAllowedPeers() override;
+		void AddAllowedPeer(uint64_t steamId) override;
+		bool IsPeerAllowed(uint64_t steamId) const override;
 
-		bool SendNegotiation(uint64_t peerSteamId, const WirePacket& packet);
-		bool ReceiveNegotiation(WirePacket& outPacket, uint64_t& outSender);
-		void DrainNegotiation();
+		bool SendNegotiation(uint64_t peerSteamId, const Domain::WirePacket& packet) override;
+		bool ReceiveNegotiation(Domain::WirePacket& outPacket, uint64_t& outSender) override;
+		void DrainNegotiation() override;
 
-		bool HasChannel1Packet();
+		bool HasChannel1Packet() override;
 
-		void DrainGekkoChannel();
-		GekkoNetAdapter* Adapter();
+		void DrainGekkoChannel() override;
+		GekkoNetAdapter* Adapter() override;
 
 		static SteamTransport& Instance();
 
@@ -43,7 +39,14 @@ namespace GekkoAddon
 		void* GetMatchmaking() const;
 
 		bool SendRaw(uint64_t peerSteamId, const void* data, int length, int channel) const;
-		bool PopRaw(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender, bool& outOversized, int channel) const;
+		bool PopRaw(
+			void* buffer,
+			uint32_t capacity,
+			uint32_t& outSize,
+			uint64_t& outSender,
+			bool& outOversized,
+			int channel) const;
+		void DrainChannel(int channel) const;
 
 		static void AdapterSend(GekkoNetAddress* addr, const char* data, int length);
 		static GekkoNetResult** AdapterReceive(int* length);

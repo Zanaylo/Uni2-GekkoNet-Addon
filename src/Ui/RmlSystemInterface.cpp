@@ -1,11 +1,29 @@
 #include "Ui/RmlSystemInterface.h"
 
 #include <Windows.h>
-#include <cstdio>
+
+namespace
+{
+	int MapRmlLogLevel(Rml::Log::Type type)
+	{
+		switch (type)
+		{
+		case Rml::Log::LT_ERROR:
+		case Rml::Log::LT_ASSERT:
+			return UNI2_LOG_ERROR;
+		case Rml::Log::LT_WARNING:
+			return UNI2_LOG_WARN;
+		case Rml::Log::LT_DEBUG:
+			return UNI2_LOG_DEBUG;
+		default:
+			return UNI2_LOG_INFO;
+		}
+	}
+}
 
 namespace GekkoAddon::Ui
 {
-	RmlSystemInterface::RmlSystemInterface(const Uni2AddonHost* host)
+	RmlSystemInterface::RmlSystemInterface(const Core::AddonHost* host)
 		: m_host(host)
 	{
 		LARGE_INTEGER freq = {};
@@ -25,30 +43,10 @@ namespace GekkoAddon::Ui
 
 	bool RmlSystemInterface::LogMessage(Rml::Log::Type type, const Rml::String& message)
 	{
-		if (m_host == nullptr || m_host->log == nullptr)
+		if (m_host == nullptr)
 			return true;
 
-		int level = UNI2_LOG_INFO;
-		switch (type)
-		{
-		case Rml::Log::LT_ERROR:
-		case Rml::Log::LT_ASSERT:
-			level = UNI2_LOG_ERROR;
-			break;
-		case Rml::Log::LT_WARNING:
-			level = UNI2_LOG_WARN;
-			break;
-		case Rml::Log::LT_DEBUG:
-			level = UNI2_LOG_DEBUG;
-			break;
-		default:
-			level = UNI2_LOG_INFO;
-			break;
-		}
-
-		char buf[512] = {};
-		snprintf(buf, sizeof(buf), "GekkoNet[RmlUi]: %s", message.c_str());
-		m_host->log(level, buf);
+		m_host->Log(MapRmlLogLevel(type), "GekkoNet[RmlUi]: %s", message.c_str());
 		return true;
 	}
 }

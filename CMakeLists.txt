@@ -74,19 +74,49 @@ target_compile_definitions(GekkoLib PRIVATE GEKKONET_STATIC)
 # --- GekkoNet Addon DLL ---
 add_library(GekkoNet SHARED
     src/AddonMain.cpp
-    src/GekkoAddonConfig.h
-    src/GekkoSessionBackend.cpp
-    src/GekkoSessionBackend.h
-    src/NegotiationProtocol.cpp
-    src/NegotiationProtocol.h
-    src/SteamTransport.cpp
-    src/SteamTransport.h
-    src/Ui/RmlSystemInterface.cpp
-    src/Ui/RmlSystemInterface.h
-    src/Ui/RmlD3D9Renderer.cpp
-    src/Ui/RmlD3D9Renderer.h
+    src/Core/AddonHost.cpp
+    src/Core/AddonHost.h
+    src/Core/Config.h
+    src/Core/ConfigStore.cpp
+    src/Core/ConfigStore.h
+    src/Core/InputHistory.cpp
+    src/Core/InputHistory.h
+    src/Core/SteamId.h
+    src/Domain/HudState.cpp
+    src/Domain/HudState.h
+    src/Domain/NegotiationProtocol.cpp
+    src/Domain/NegotiationProtocol.h
+    src/Domain/PacingPolicy.cpp
+    src/Domain/PacingPolicy.h
+    src/Infra/GameMemory.cpp
+    src/Infra/GameMemory.h
+    src/Infra/GameOffsets.h
+    src/Infra/GgpoAbi.h
+    src/Infra/ITransport.h
+    src/Infra/SteamTransport.cpp
+    src/Infra/SteamTransport.h
+    src/Session/GekkoHelpers.cpp
+    src/Session/GekkoHelpers.h
+    src/Session/HybridSession.cpp
+    src/Session/HybridSession.h
+    src/Session/HybridSpectatorSession.cpp
+    src/Session/HybridSpectatorSession.h
+    src/Session/SessionBackend.cpp
+    src/Session/SessionBackend.h
+    src/Session/SessionContext.h
     src/Ui/GekkoRmlUi.cpp
     src/Ui/GekkoRmlUi.h
+    src/Ui/HudView.cpp
+    src/Ui/HudView.h
+    src/Ui/LobbySlotTracker.cpp
+    src/Ui/LobbySlotTracker.h
+    src/Ui/RmlD3D9Renderer.cpp
+    src/Ui/RmlD3D9Renderer.h
+    src/Ui/RmlSystemInterface.cpp
+    src/Ui/RmlSystemInterface.h
+    src/Ui/RmlTemplates.h
+    src/Ui/SettingsView.cpp
+    src/Ui/SettingsView.h
     GekkoNet.def
     GekkoNet.rc
 )
@@ -113,4 +143,17 @@ set_target_properties(GekkoNet PROPERTIES
     OUTPUT_NAME "GekkoNet"
     PREFIX ""
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/bin/$<CONFIG>"
+)
+
+# --- Unit Tests (pure Core/Domain modules) ---
+add_executable(GekkoNetTests
+    tests/UnitTests.cpp
+    src/Core/InputHistory.cpp
+    src/Domain/HudState.cpp
+    src/Domain/NegotiationProtocol.cpp
+    src/Domain/PacingPolicy.cpp
+)
+
+target_include_directories(GekkoNetTests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )

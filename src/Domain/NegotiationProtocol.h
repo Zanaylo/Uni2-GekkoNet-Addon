@@ -1,10 +1,10 @@
 #pragma once
 
-#include "GekkoAddonConfig.h"
+#include "Core/Config.h"
 
 #include <cstdint>
 
-namespace GekkoAddon
+namespace GekkoAddon::Domain
 {
 	enum class WireKind : uint8_t
 	{
@@ -43,15 +43,15 @@ namespace GekkoAddon
 	struct NegotiatedParams
 	{
 		int maxPrediction = 8;
-		bool desyncCheck = true;
+		bool desyncCheck = false;
 	};
 
 	struct NegotiationStep
 	{
 		bool sendPacket = false;
 		WirePacket packet = {};
-		BackendMode mode = BackendMode::Negotiating;
-		FallbackReason fallbackReason = FallbackReason::None;
+		Core::BackendMode mode = Core::BackendMode::Negotiating;
+		Core::FallbackReason fallbackReason = Core::FallbackReason::None;
 		NegotiatedParams agreed = {};
 	};
 
@@ -62,12 +62,14 @@ namespace GekkoAddon
 		static constexpr uint32_t kLobbyKnownTimeoutMs = 4500;
 		static constexpr int kMinPrediction = 4;
 		static constexpr int kMaxPrediction = 15;
+		static constexpr int kMinTimeoutMs = 400;
+		static constexpr int kMaxTimeoutMs = 5000;
 
 		void Begin(
 			uint64_t localSteamId,
 			uint64_t remoteSteamId,
 			uint32_t nonce,
-			const Config& config,
+			const Core::Config& config,
 			LobbyPeerKnowledge lobbyKnowledge,
 			uint32_t nowMs);
 
@@ -76,26 +78,29 @@ namespace GekkoAddon
 		NegotiationStep OnPacket(const WirePacket& packet, uint64_t fromSteamId, uint32_t nowMs);
 		NegotiationStep Tick(uint32_t nowMs, bool channel1HasTraffic);
 
-		BackendMode Mode() const { return m_mode; }
-		FallbackReason Reason() const { return m_fallbackReason; }
+		Core::BackendMode Mode() const { return m_mode; }
+		Core::FallbackReason Reason() const { return m_fallbackReason; }
 		const NegotiatedParams& Agreed() const { return m_agreed; }
 
 		static bool IsValidPacket(const void* data, int size, WirePacket& out);
 		static WirePacket MakeDecline(uint64_t localSteamId, uint64_t remoteSteamId, uint32_t nonce);
 
 	private:
+		NegotiationStep CurrentStep() const;
+		NegotiationStep Fail(Core::FallbackReason reason);
+		NegotiationStep HandleHello(const WirePacket& packet, uint32_t nowMs);
+		NegotiationStep HandleAccept(const WirePacket& packet);
 		WirePacket BuildPacket(WireKind kind) const;
 		void ComputeAgreed(uint8_t remoteMaxPrediction, uint8_t remoteFlags);
-		NegotiationStep Fail(FallbackReason reason);
 
-		BackendMode m_mode = BackendMode::Idle;
-		FallbackReason m_fallbackReason = FallbackReason::None;
+		Core::BackendMode m_mode = Core::BackendMode::Idle;
+		Core::FallbackReason m_fallbackReason = Core::FallbackReason::None;
 		NegotiatedParams m_agreed = {};
 		uint64_t m_localSteamId = 0;
 		uint64_t m_remoteSteamId = 0;
 		uint32_t m_nonce = 0;
 		int m_localMaxPrediction = 8;
-		bool m_localDesyncCheck = true;
+		bool m_localDesyncCheck = false;
 		uint32_t m_startedAtMs = 0;
 		uint32_t m_lastSendAtMs = 0;
 		uint32_t m_timeoutMs = 1500;

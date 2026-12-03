@@ -1,8 +1,7 @@
 #pragma once
 
-#include "GekkoAddonConfig.h"
-
-#include <Addons/AddonApi.h>
+#include "Core/AddonHost.h"
+#include "Core/Config.h"
 
 #include <cstdint>
 
@@ -11,16 +10,16 @@ namespace GekkoAddon::Ui
 	class GekkoRmlUi
 	{
 	public:
-		using ConfigChangedFn = void(*)(const Config& newConfig);
+		using ConfigChangedFn = void (*)(const Core::Config& newConfig);
 
 		static bool Install(
-			const Uni2AddonHost* host,
-			const Config& initialConfig,
+			const Core::AddonHost& host,
+			const Core::Config& initialConfig,
 			bool devUiTest,
 			ConfigChangedFn onConfigChanged);
 		static void Shutdown();
 
-		static void SyncConfig(const Config& cfg);
+		static void SyncConfig(const Core::Config& cfg);
 		static void ToggleSettingsPanel();
 		static bool IsSettingsPanelOpen();
 
