@@ -1,0 +1,14 @@
+build/
+build-debug/
+out/
+bin/
+obj/
+.vs/
+Debug/
+Release/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.exp
+*.lib

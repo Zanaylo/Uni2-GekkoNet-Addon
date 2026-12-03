@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <ProjectGuid>{C4D7A18E-9B2F-4E3A-8C51-6F2D3E9A4B70}</ProjectGuid>
+    <RootNamespace>UNI2GekkoNet</RootNamespace>
+    <Keyword>MakeFileProj</Keyword>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
+    <ConfigurationType>Makefile</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
+    <ConfigurationType>Makefile</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
+    <NMakeBuildCommandLine>cmd /c "$(ProjectDir)build.bat" Debug</NMakeBuildCommandLine>
+    <NMakeReBuildCommandLine>cmd /c "$(ProjectDir)build.bat" Debug rebuild</NMakeReBuildCommandLine>
+    <NMakeCleanCommandLine>cmd /c "$(ProjectDir)build.bat" Debug clean</NMakeCleanCommandLine>
+    <NMakeOutput>$(ProjectDir)bin\Debug\GekkoNet.dll</NMakeOutput>
+    <NMakePreprocessorDefinitions>WIN32;_DEBUG;WIN32_LEAN_AND_MEAN;NOMINMAX;_CRT_SECURE_NO_WARNINGS;GEKKONET_STATIC;RMLUI_STATIC_LIB;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
+    <NMakeIncludeSearchPath>$(ProjectDir)src;$(ProjectDir)include;$(ProjectDir)depends\GekkoLib\include;$(ProjectDir)depends\GekkoLib\include\private;$(ProjectDir)depends\GekkoLib\thirdparty;$(ProjectDir)build-debug\_deps\rmlui-src\Include;$(NMakeIncludeSearchPath)</NMakeIncludeSearchPath>
+    <AdditionalOptions>/std:c++20</AdditionalOptions>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+    <NMakeBuildCommandLine>cmd /c "$(ProjectDir)build.bat" Release</NMakeBuildCommandLine>
+    <NMakeReBuildCommandLine>cmd /c "$(ProjectDir)build.bat" Release rebuild</NMakeReBuildCommandLine>
+    <NMakeCleanCommandLine>cmd /c "$(ProjectDir)build.bat" Release clean</NMakeCleanCommandLine>
+    <NMakeOutput>$(ProjectDir)bin\Release\GekkoNet.dll</NMakeOutput>
+    <NMakePreprocessorDefinitions>WIN32;NDEBUG;WIN32_LEAN_AND_MEAN;NOMINMAX;_CRT_SECURE_NO_WARNINGS;GEKKONET_STATIC;RMLUI_STATIC_LIB;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
+    <NMakeIncludeSearchPath>$(ProjectDir)src;$(ProjectDir)include;$(ProjectDir)depends\GekkoLib\include;$(ProjectDir)depends\GekkoLib\include\private;$(ProjectDir)depends\GekkoLib\thirdparty;$(ProjectDir)build\_deps\rmlui-src\Include;$(NMakeIncludeSearchPath)</NMakeIncludeSearchPath>
+    <AdditionalOptions>/std:c++20</AdditionalOptions>
+  </PropertyGroup>
+  <ItemGroup>
+    <ClCompile Include="src\AddonMain.cpp" />
+    <ClCompile Include="src\GekkoSessionBackend.cpp" />
+    <ClCompile Include="src\NegotiationProtocol.cpp" />
+    <ClCompile Include="src\SteamTransport.cpp" />
+    <ClCompile Include="src\Ui\GekkoRmlUi.cpp" />
+    <ClCompile Include="src\Ui\RmlD3D9Renderer.cpp" />
+    <ClCompile Include="src\Ui\RmlSystemInterface.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="include\Addons\AddonApi.h" />
+    <ClInclude Include="src\GekkoAddonConfig.h" />
+    <ClInclude Include="src\GekkoSessionBackend.h" />
+    <ClInclude Include="src\NegotiationProtocol.h" />
+    <ClInclude Include="src\SteamTransport.h" />
+    <ClInclude Include="src\Ui\GekkoRmlUi.h" />
+    <ClInclude Include="src\Ui\RmlD3D9Renderer.h" />
+    <ClInclude Include="src\Ui\RmlSystemInterface.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="GekkoNet.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="addon.ini" />
+    <None Include="build.bat" />
+    <None Include="CMakeLists.txt" />
+    <None Include="GekkoNet.def" />
+    <None Include="README.md" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets" />
+</Project>

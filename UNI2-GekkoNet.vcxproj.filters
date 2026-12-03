@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Source Files">
+      <UniqueIdentifier>{4FC737F1-C7A5-4376-A066-2A32D752A2FF}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\Ui">
+      <UniqueIdentifier>{7A9D1E3B-4C82-4F55-9D1A-2B6E8C4F3A12}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files">
+      <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Ui">
+      <UniqueIdentifier>{3F8B2C14-6E51-4A92-B7D0-8E1C5A2F6D93}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Addons">
+      <UniqueIdentifier>{5E1D9F4A-2B73-4C68-8A2E-9F4B1C7D2E05}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Resource Files">
+      <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src\AddonMain.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\GekkoSessionBackend.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\NegotiationProtocol.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\SteamTransport.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\Ui\GekkoRmlUi.cpp"><Filter>Source Files\Ui</Filter></ClCompile>
+    <ClCompile Include="src\Ui\RmlD3D9Renderer.cpp"><Filter>Source Files\Ui</Filter></ClCompile>
+    <ClCompile Include="src\Ui\RmlSystemInterface.cpp"><Filter>Source Files\Ui</Filter></ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\GekkoAddonConfig.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\GekkoSessionBackend.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\NegotiationProtocol.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\SteamTransport.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\Ui\GekkoRmlUi.h"><Filter>Header Files\Ui</Filter></ClInclude>
+    <ClInclude Include="src\Ui\RmlD3D9Renderer.h"><Filter>Header Files\Ui</Filter></ClInclude>
+    <ClInclude Include="src\Ui\RmlSystemInterface.h"><Filter>Header Files\Ui</Filter></ClInclude>
+    <ClInclude Include="include\Addons\AddonApi.h"><Filter>Header Files\Addons</Filter></ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="GekkoNet.rc"><Filter>Resource Files</Filter></ResourceCompile>
+    <None Include="addon.ini"><Filter>Resource Files</Filter></None>
+    <None Include="GekkoNet.def"><Filter>Resource Files</Filter></None>
+    <None Include="CMakeLists.txt" />
+    <None Include="build.bat" />
+    <None Include="README.md" />
+  </ItemGroup>
+</Project>

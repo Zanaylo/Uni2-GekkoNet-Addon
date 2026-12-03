@@ -1,0 +1,4 @@
+LIBRARY GekkoNet
+EXPORTS
+	UNI2_AddonInit
+	UNI2_AddonShutdown
