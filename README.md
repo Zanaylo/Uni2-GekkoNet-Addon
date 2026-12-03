@@ -9,7 +9,6 @@ Native add-on for **UNDER NIGHT IN-BIRTH II Sys:Celes** (loaded via UNI2 Improve
 
 - Peer-to-peer GekkoNet rollback netcode over Steam P2P (up to `15f` rollback prediction window, negotiated automatically via `min(local, remote)`).
 - Automatic fallback to vanilla GGPO when the opponent does not have GekkoNet.
-- Inputs-only spectator support + confirmed-input provider for mid-match room spectating.
 - In-game RmlUi lobby dots, VS screen badge, battle status pill, and settings panel.
 
 ## Building (Windows, x86 / Win32)
