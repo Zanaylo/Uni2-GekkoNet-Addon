@@ -327,13 +327,17 @@ void Gekko::SpectatorSession::HandleReceivedInputs()
 
             auto& input_q = _msg.GetNetPlayerQueue(handle);
             const Frame min_frame = last_added - (i32)input_q.size() + 1;
+            bool added = false;
             for (int i = last_recv; i <= last_added; i++) {
                 if (i >= min_frame) {
                     int current_idx = i - min_frame;
                     u8* input = input_q[current_idx].get();
                     _sync.AddRemoteInput(handle, input, i);
-                    _msg.SendInputAck(handle, i, 0);
+                    added = true;
                 }
+            }
+            if (added) {
+                _msg.SendInputAck(handle, last_added, 0, 0);
             }
         }
     }

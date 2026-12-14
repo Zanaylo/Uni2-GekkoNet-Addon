@@ -1,50 +1,42 @@
 #pragma once
 
 #include "Core/Config.h"
+#include "Domain/SpectatorStream.h"
+#include "Infra/GameOffsets.h"
 #include "Infra/GgpoAbi.h"
 #include "Session/SessionContext.h"
 
 #include <Addons/AddonApi.h>
-#include <gekkonet.h>
 
 #include <cstddef>
 #include <cstdint>
 
 namespace GekkoAddon::Session
 {
-	struct SpectatorLaunchArgs
-	{
-		void** outSessionSlot = nullptr;
-		Infra::GgpoCallbacks callbacks = {};
-		const char* game = nullptr;
-		uint32_t numPlayers = 2;
-		uint32_t inputSize = Core::kInputBytesPerPlayer;
-		uint32_t localPort = 0;
-		const char* hostIp = nullptr;
-		uint32_t hostPort = 0;
-		uint32_t hostSteamLow = 0;
-		uint32_t hostSteamHigh = 0;
-	};
-
 	class HybridSpectatorSession
 	{
 	public:
-		static constexpr uint32_t kFallbackTimeoutMs = 3500;
-		static constexpr unsigned char kBufferFrames = 4;
-
+		// Constructed in-place inside UNI2's 0x2f2c4 SpectatorBackend allocation.
 		const Infra::GgpoSessionVTable* m_vtable = nullptr;
 
-		HybridSpectatorSession(const SessionDependencies& deps, const SpectatorLaunchArgs& args);
+		HybridSpectatorSession(
+			const SessionDependencies& deps,
+			const Infra::GgpoCallbacks& callbacks,
+			const PendingSessionContext& ctx);
 		~HybridSpectatorSession();
 
-		bool IsValid() const { return m_gekko != nullptr && m_hostGekkoHandle >= 0; }
 		bool QueryStatus(Uni2NetSessionStatus& out) const;
+		int PlayFrame() const { return m_buffer.PlayFrame(); }
+		int BufferedFrames() const { return m_buffer.BufferedFrames(); }
 
 	private:
-		void InitializeGekko();
-		void ProcessEvents(bool fromUpdate);
-		void HandleEvent(const GekkoSessionEvent& ev);
-		void FallbackToStockSpectator(const char* reason);
+		void SendControl(Domain::SpectatorPacketKind kind, int frame) const;
+		void PollSpectator();
+		void MarkRunning();
+		void MarkDisconnected(const char* reason);
+
+		static bool __stdcall CatchUpPredicate(void* user);
+		static bool __stdcall PresentSkipPredicate(void* user);
 
 		static void* __fastcall ThunkDtor(void* raw, void*, uint32_t flags);
 		static int __fastcall ThunkDoPoll(void* raw, void*, int timeout, int extra);
@@ -52,7 +44,7 @@ namespace GekkoAddon::Session
 		static int __fastcall ThunkAddLocalInput(void* raw, void*, int handle, void* values, int size);
 		static int __fastcall ThunkSyncInput(void* raw, void*, void* values, int size, int* disconnectFlags);
 		static int __fastcall ThunkIncrementFrame(void* raw, void*);
-		static int __fastcall ThunkChat(void* raw, void*, const char* text);
+		static int __fastcall ThunkChat(void*, void*, const char*);
 		static int __fastcall ThunkDisconnectPlayer(void* raw, void*, int handle);
 		static int __fastcall ThunkGetNetworkStats(void* raw, void*, int handle, Infra::GgpoNetworkStats* stats);
 		static int __fastcall ThunkLogv(void*, void*, const char*, void*);
@@ -66,29 +58,24 @@ namespace GekkoAddon::Session
 		static const Infra::GgpoSessionVTable kVTable;
 
 		const SessionDependencies* m_deps = nullptr;
-		void** m_outSessionSlot = nullptr;
-		void* m_fallbackStock = nullptr;
+		Core::Config m_config;
 		Infra::GgpoCallbacks m_callbacks = {};
-		char m_gameName[32] = {};
-		char m_hostIp[64] = {};
-		uint32_t m_numPlayers = 2;
-		uint32_t m_inputSize = Core::kInputBytesPerPlayer;
-		uint32_t m_localPort = 0;
-		uint32_t m_hostPort = 0;
-		uint32_t m_hostSteamLow = 0;
-		uint32_t m_hostSteamHigh = 0;
+		uint64_t m_localSteamId = 0;
 		uint64_t m_hostSteamId = 0;
-		uint32_t m_startedAtMs = 0;
 
-		int m_disconnectTimeout = 8000;
-		int m_extraTimeout = 0;
-		GekkoSession* m_gekko = nullptr;
-		int m_hostGekkoHandle = -1;
+		Domain::SpectatorViewerBuffer m_buffer;
 		bool m_synchronizing = true;
-		bool m_disconnected = false;
-		int m_processedPollEvents = 0;
+		bool m_hostDisconnected = false;
+		int m_disconnectTimeout = 8000;
+		uint32_t m_createdMs = 0;
+		uint32_t m_lastJoinReqMs = 0;
+		uint32_t m_lastPacketMs = 0;
+		int m_playedFrames = 0;
+		uint8_t m_rxBuf[2048] = {};
 	};
 
 	static_assert(offsetof(HybridSpectatorSession, m_vtable) == 0,
 		"HybridSpectatorSession m_vtable must be at offset 0");
+	static_assert(sizeof(HybridSpectatorSession) <= Infra::GameOffsets::kSpectatorBackendAllocationBytes,
+		"HybridSpectatorSession exceeds SpectatorBackend size");
 }

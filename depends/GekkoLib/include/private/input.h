@@ -52,6 +52,8 @@ namespace Gekko {
 
 		void SetRunaheadMode(bool running_ahead);
 
+		bool CanAdvance(Frame frame);
+
 		Frame GetLastReceivedFrame();
 
         void SetLastReceivedFrame(Frame frame);

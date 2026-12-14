@@ -2,7 +2,15 @@
 
 #include "Core/Config.h"
 #include "Core/InputHistory.h"
+#include "Domain/AdaptiveTuning.h"
+#include "Domain/AutoTuning.h"
+#include "Domain/MicroProfiler.h"
 #include "Domain/NegotiationProtocol.h"
+#include "Domain/PacingPolicy.h"
+#include "Domain/PhaseAligner.h"
+#include "Domain/RollbackWindow.h"
+#include "Domain/SoundRewind.h"
+#include "Domain/SpectatorStream.h"
 #include "Infra/GameOffsets.h"
 #include "Infra/GgpoAbi.h"
 #include "Session/SessionContext.h"
@@ -12,9 +20,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace GekkoAddon::Session
 {
+	struct ReadoutState
+	{
+		int inputDelay = 0;
+		int rollbackFrames = 0;
+		int runaheadFrames = 0;
+	};
+
 	class HybridSession
 	{
 	public:
@@ -34,29 +50,45 @@ namespace GekkoAddon::Session
 		int GetConfirmedFrame() const;
 		bool ReadConfirmedInput(int frame, uint8_t* out32) const;
 		bool QueryStatus(Uni2NetSessionStatus& out) const;
+		bool ReadReadout(ReadoutState& out) const;
 
 	private:
-		bool ActivateGekkoNet(const Domain::NegotiatedParams& agreed);
-		void AddActivePlayers();
-		void AddSpectators();
-		void ApplyInitialGekkoSettings();
+		struct Stats
+		{
+			int liveFrames = 0;
+			int pacedFrames = 0;
+		};
 
-		int ResolveLocalGekkoHandle(int ggpoHandle) const;
-		int ResolveRemoteGekkoHandle(int ggpoHandle) const;
-		int ResolveDisconnectGekkoHandle(int ggpoHandle) const;
+		bool IsGekkoActive() const { return m_mode == Core::BackendMode::GekkoNet && m_gekko != nullptr; }
+		int PeerGgpoHandle() const;
+		int GekkoHandleFor(int ggpoHandle) const;
+
+		void SendAll(const Domain::Outbox& outbox) const;
+		void PumpNegotiation(uint32_t nowMs);
+		bool TickNegotiation();
+		bool ActivateGekkoNet();
+		bool AddActors();
+		void ApplyTuning();
+		void PollGekko();
+		bool IsAuthorizedSpectator(uint64_t senderSteamId) const;
+		void PumpSpectators();
+		void UpdateAdaptiveState();
+		void UpdatePhaseAlignment();
 
 		void ProcessSessionEvents(bool fromUpdateSession);
 		void HandleSessionEvent(const GekkoSessionEvent& ev);
-		void HandlePlayerConnected(int connectedHandle);
-		void HandleSessionStarted();
-		void HandlePlayerDisconnected(int disconnectedHandle);
+		void NotifyPeerSynchronized();
+		void MarkRunning();
+		void HandlePeerDisconnected();
 
+		bool RunGameEvents(bool stopAtLiveAdvance);
+		void CloseSoundRewind();
+		uint32_t SerializeState(unsigned char* buffer, int frame) const;
 		void ExecuteSave(const GekkoGameEvent::GekkoEventData::GekkoSave& save);
 		void ExecuteLoad(const GekkoGameEvent::GekkoEventData::GekkoLoad& load);
 		void RunResimAdvance(const GekkoGameEvent::GekkoEventData::GekkoAdvance& adv);
-		void ApplySmoothPacing();
-		void PumpNegotiationTraffic();
-		bool TickNegotiation();
+		void TrackRollbacks();
+		void LogSummary() const;
 
 		static void FallbackToPeer2Peer(HybridSession* self, Core::FallbackReason reason);
 
@@ -80,6 +112,7 @@ namespace GekkoAddon::Session
 		static const Infra::GgpoSessionVTable kVTable;
 
 		const SessionDependencies* m_deps = nullptr;
+		Core::Config m_config;
 		Infra::GgpoCallbacks m_callbacks = {};
 		char m_gameName[32] = {};
 		uint32_t m_localPort = 0;
@@ -88,11 +121,12 @@ namespace GekkoAddon::Session
 
 		uint64_t m_localSteamId = 0;
 		uint64_t m_remoteSteamId = 0;
-		uint32_t m_nonce = 0;
+		uint64_t m_lobbyId = 0;
+		uint64_t m_initialSpectators[Core::kMaxRoomSpectators] = {};
+		int m_initialSpectatorCount = 0;
 
 		Infra::GgpoPlayer m_players[Core::kMaxGgpoPlayers] = {};
 		int m_playerCount = 0;
-		int m_spectatorCount = 0;
 		int m_delayHandle = 0;
 		int m_frameDelay = 0;
 		int m_disconnectTimeout = 8000;
@@ -100,8 +134,16 @@ namespace GekkoAddon::Session
 		int m_extraTimeout = 3000;
 
 		Core::BackendMode m_mode = Core::BackendMode::Negotiating;
-		Domain::NegotiationProtocol m_negotiation = {};
-		Domain::NegotiatedParams m_agreed = {};
+		Domain::NegotiationProtocol m_negotiation;
+		Domain::LinkQuality m_link;
+		Domain::Tuning m_tuning;
+		int m_effectiveDelay = 0;
+		int m_runahead = 0;
+		int m_inputDelay = 0;
+		int m_saveStride = Core::kDefaultSaveStride;
+		uint32_t m_lastRttSampleSeq = 0;
+		int m_lastStrideCheckFrame = 0;
+
 		GekkoSession* m_gekko = nullptr;
 		int m_localGekkoHandle = -1;
 		int m_remoteGekkoHandle = -1;
@@ -109,20 +151,32 @@ namespace GekkoAddon::Session
 		int m_remoteGgpoHandle = -1;
 
 		bool m_synchronizing = true;
-		bool m_remoteConnectedNotified = false;
+		bool m_peerNotified = false;
 		bool m_remoteDisconnected = false;
 		int m_processedPollEvents = 0;
 		int m_disconnectFlags = 0;
-		int m_desyncCount = 0;
-		uint32_t m_lastStallMs = 0;
 
+		uint32_t m_lastRollbackCount = 0;
+		uint32_t m_lastStallCount = 0;
+		Domain::RollbackWindow m_rollbacks;
+		Domain::SoundRewind m_soundRewind;
+		Domain::PacingPolicy m_pacer;
+		Domain::PhaseAligner m_phaseAligner;
+		Domain::AdaptiveTuning m_adaptive;
+		Domain::SpectatorHostStream m_spectators;
+		mutable Domain::SessionProfile m_profile;
+		Stats m_stats;
 		Core::InputHistory m_history;
+		uint8_t m_spectatorRxBuf[2048] = {};
+		std::vector<Domain::SpectatorHostStream::OutPacket> m_spectatorOut;
 
 		GekkoGameEvent** m_events = nullptr;
 		int m_eventCount = 0;
 		int m_nextEventIndex = 0;
 		bool m_hasLiveInputs = false;
 		bool m_inResimAdvance = false;
+		const unsigned char* m_lastSavedBuffer = nullptr;
+		uint32_t m_lastSavedLength = 0;
 		uint8_t m_liveInputs[Core::kTotalInputBytes] = {};
 		uint8_t m_resimInputs[Core::kTotalInputBytes] = {};
 	};

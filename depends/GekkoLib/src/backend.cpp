@@ -1,5 +1,6 @@
 #include "backend.h"
 
+#include <algorithm>
 #include <cassert>
 #include <climits>
 #include <cstring>
@@ -13,6 +14,7 @@ Gekko::MessageSystem::MessageSystem()
 	_input_size = 0;
     _state_size = 0;
     _accept_spectator_state = false;
+    _desync_detection = false;
     _last_sent_network_check = 0;
     _disconnect_timeout = NetStats::DISCONNECT_TIMEOUT;
 
@@ -27,12 +29,14 @@ void Gekko::MessageSystem::Init(
     u8 num_players,
     u32 input_size,
     u32 state_size,
-    bool accept_spectator_state)
+    bool accept_spectator_state,
+    bool desync_detection)
 {
     _num_players = num_players;
 	_input_size = input_size;
     _state_size = state_size;
     _accept_spectator_state = accept_spectator_state;
+    _desync_detection = desync_detection;
 
     _net_player_queue.resize(num_players);
 
@@ -53,9 +57,10 @@ void Gekko::MessageSystem::NetInputQueue::TrimToAck(Frame min_ack, u32 max_size)
     // compute target size from ack
     u32 target = (u32)inputs.size();
     if (min_ack != INT_MAX) {
-        Frame oldest = last_added_input - (Frame)inputs.size() + 1;
-        Frame acked = std::max((Frame)0, min_ack - oldest + 1);
-        target = (u32)inputs.size() - std::min((u32)acked, (u32)inputs.size());
+        const i64 oldest = (i64)last_added_input - (i64)inputs.size() + 1;
+        const i64 acked = std::max<i64>(0, (i64)min_ack - oldest + 1);
+        const u64 drop = std::min<u64>((u64)acked, (u64)inputs.size());
+        target = (u32)((u64)inputs.size() - drop);
     }
 
     // apply safety cap
@@ -103,6 +108,12 @@ void Gekko::MessageSystem::SendPendingOutput(GekkoNetAdapter* host)
 	if (!remotes.empty() && !locals.empty()) {
 		for (auto& peer : remotes) {
 			SendInputsToPeer(peer.get(), host, false);
+		}
+	}
+	for (auto& peer : remotes) {
+		if (peer->needs_ack && peer->GetStatus() == Connected && peer->pending_ack_frame >= 0) {
+			SendInputAck(peer->handle, peer->pending_ack_frame, peer->pending_local_adv_q4, peer->local_phase_waste_q8);
+			peer->needs_ack = false;
 		}
 	}
 	// check for disconnects (runs even in spectator sessions with no locals)
@@ -210,6 +221,13 @@ void Gekko::MessageSystem::HandleData(GekkoNetAdapter* host, GekkoNetResult** da
 
             // Drop untrusted datagrams from non-session peers before deserialization.
             if (IsKnownPeer(addr)) {
+                if (res->recv_time_us > 0) {
+                    for (auto& peer : remotes) {
+                        if (peer->address.Equals(addr)) {
+                            peer->last_recv_time_us = res->recv_time_us;
+                        }
+                    }
+                }
                 _bin_buffer.clear();
                 _bin_buffer.insert(_bin_buffer.begin(), (u8*)res->data, (u8*)res->data + res->data_len);
 
@@ -343,7 +361,7 @@ void Gekko::MessageSystem::SendPendingDisconnects()
     }
 }
 
-void Gekko::MessageSystem::SendInputAck(Handle player, Frame frame, i8 local_advantage)
+void Gekko::MessageSystem::SendInputAck(Handle player, Frame frame, i16 local_advantage_q4, u8 phase_waste_q8)
 {
 	auto plyr = GetPlayerByHandle(player);
 
@@ -360,9 +378,25 @@ void Gekko::MessageSystem::SendInputAck(Handle player, Frame frame, i8 local_adv
 
     InputAckMsg body = {};
 	body.ack_frame = frame;
-	body.frame_advantage = local_advantage;
+	body.frame_advantage_q4 = local_advantage_q4;
+	body.phase_waste_q8 = phase_waste_q8;
 
     message->pkt.body = body;
+}
+
+void Gekko::MessageSystem::QueuePiggybackAck(Handle player, Frame frame, i16 local_advantage_q4, u8 phase_waste_q8)
+{
+	auto plyr = GetPlayerByHandle(player);
+	if (!plyr) {
+		return;
+	}
+
+	if (frame > plyr->pending_ack_frame) {
+		plyr->pending_ack_frame = frame;
+	}
+	plyr->pending_local_adv_q4 = local_advantage_q4;
+	plyr->local_phase_waste_q8 = phase_waste_q8;
+	plyr->needs_ack = true;
 }
 
 std::vector<Handle> Gekko::MessageSystem::GetRemoteHandlesForAddress(NetAddress* addr)
@@ -813,8 +847,18 @@ void Gekko::MessageSystem::HandleTooFarBehindActors(bool spectator)
 	}
 }
 
+void Gekko::MessageSystem::SetExternalClockUs(i64 clock_us)
+{
+    _external_clock_us = clock_us;
+    _has_external_clock = true;
+}
+
 u64 Gekko::MessageSystem::TimeSinceEpoch()
 {
+    if (_has_external_clock) {
+        const i64 clamped_ms = _external_clock_us > 0 ? (_external_clock_us / 1000) : 0;
+        return 100000ULL + (u64)clamped_ms;
+    }
 	using namespace std::chrono;
 	return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
@@ -960,11 +1004,10 @@ void Gekko::MessageSystem::OnSyncRequest(NetAddress& addr, NetPacket& pkt)
     u64 now = TimeSinceEpoch();
     auto body = std::get_if<SyncMsg>(&pkt.body);
 
-    if (!body) {
+    if (!body || body->rng_data == 0) {
         return;
     }
 
-    // handle requests and set the peer its session magic for both remotes and spectators
     std::vector<std::unique_ptr<Player>>* current = &remotes;
     for (u32 i = 0; i < 2; i++)
     {
@@ -973,7 +1016,7 @@ void Gekko::MessageSystem::OnSyncRequest(NetAddress& addr, NetPacket& pkt)
         }
 
         for (auto& player : *current) {
-            if (player->address.Equals(addr)) {
+            if (player->address.Equals(addr) && player->GetStatus() == Initiating) {
                 player->session_magic = body->rng_data;
                 if (player->sync_num == 0) {
                     player->stats.last_sent_sync_message = now;
@@ -995,11 +1038,10 @@ void Gekko::MessageSystem::OnSyncResponse(NetAddress& addr, NetPacket& pkt)
     u64 now = TimeSinceEpoch();
     auto body = std::get_if<SyncMsg>(&pkt.body);
 
-    if (!body) {
+    if (!body || body->rng_data == 0) {
         return;
     }
 
-    // handle sync responses for both remotes and spectators
     std::vector<std::unique_ptr<Player>>* current = &remotes;
     for (u32 i = 0; i < 2; i++)
     {
@@ -1008,31 +1050,39 @@ void Gekko::MessageSystem::OnSyncResponse(NetAddress& addr, NetPacket& pkt)
         }
 
         for (auto& player : *current) {
-            if (player->GetStatus() == Connected) {
-                // connected but the remote is still asking ? maybe high packet loss? send a response again
-                should_send++;
+            if (!player->address.Equals(addr)) {
                 continue;
             }
 
-            if (player->address.Equals(addr)) {
-                player->session_magic = body->rng_data;
-                if (player->sync_num < NUM_TO_SYNC) {
-                    player->sync_num++;
-                    should_send++;
+            if (player->GetStatus() == Connected) {
+                if (now >= player->stats.last_sent_sync_message + NetStats::SYNC_MSG_DELAY) {
                     player->stats.last_sent_sync_message = now;
-                    session_events.AddPlayerSyncingEvent(
-                        player->handle,
-                        player->sync_num,
-                        NUM_TO_SYNC
-                    );
-                    continue;
+                    should_send++;
                 }
+                continue;
+            }
 
-                if (player->sync_num >= NUM_TO_SYNC) {
-                    player->SetStatus(Connected);
-                    session_events.AddPlayerConnectedEvent(player->handle);
-                    continue;
-                }
+            if (player->GetStatus() != Initiating) {
+                continue;
+            }
+
+            player->session_magic = body->rng_data;
+            if (player->sync_num < NUM_TO_SYNC) {
+                player->sync_num++;
+                should_send++;
+                player->stats.last_sent_sync_message = now;
+                session_events.AddPlayerSyncingEvent(
+                    player->handle,
+                    player->sync_num,
+                    NUM_TO_SYNC
+                );
+                continue;
+            }
+
+            if (player->sync_num >= NUM_TO_SYNC) {
+                player->SetStatus(Connected);
+                session_events.AddPlayerConnectedEvent(player->handle);
+                continue;
             }
         }
     }
@@ -1119,7 +1169,18 @@ void Gekko::MessageSystem::OnInputs(NetAddress& addr, NetPacket& pkt)
 
             auto player = GetPlayerByHandle(handles[i]);
             if (player) {
-                player->stats.last_received_frame = TimeSinceEpoch();
+                const u64 now = TimeSinceEpoch();
+                player->stats.last_received_frame = now;
+                player->remote_phase_waste_q8 = body->phase_waste_q8;
+                const Frame max_valid_ack = GetLastAddedInput(false);
+                if (max_valid_ack != INT_MAX && body->ack_frame >= 0 && body->ack_frame <= max_valid_ack &&
+                    player->stats.last_acked_frame < body->ack_frame) {
+                    player->stats.last_acked_frame = body->ack_frame;
+                    player->last_progress_time_ms = now;
+                    const i16 clamped_adv = std::clamp<i16>(
+                        body->frame_advantage_q4, -MAX_FRAME_ADVANTAGE_Q4, MAX_FRAME_ADVANTAGE_Q4);
+                    player->adv_history.SetRemoteAdvantage(clamped_adv);
+                }
             }
         }
     }
@@ -1134,17 +1195,27 @@ void Gekko::MessageSystem::OnInputAck(NetAddress& addr, NetPacket& pkt)
     }
 
     const Frame ack_frame = body->ack_frame;
-    const i8 remote_advantage = (i8)body->frame_advantage;
+    const i16 remote_advantage_q4 = std::clamp<i16>(
+        body->frame_advantage_q4, -MAX_FRAME_ADVANTAGE_Q4, MAX_FRAME_ADVANTAGE_Q4);
+    const u64 now = TimeSinceEpoch();
+    const Frame max_remote_ack = GetLastAddedInput(false);
+    const Frame max_spec_ack = GetLastAddedInput(true);
 
     for (auto& player : remotes) {
-        if (player->address.Equals(addr) && player->stats.last_acked_frame < ack_frame) {
-            player->stats.last_acked_frame = ack_frame;
-            player->adv_history.SetRemoteAdvantage(remote_advantage);
+        if (player->address.Equals(addr)) {
+            player->remote_phase_waste_q8 = body->phase_waste_q8;
+            if (max_remote_ack != INT_MAX && ack_frame >= 0 && ack_frame <= max_remote_ack &&
+                player->stats.last_acked_frame < ack_frame) {
+                player->stats.last_acked_frame = ack_frame;
+                player->last_progress_time_ms = now;
+                player->adv_history.SetRemoteAdvantage(remote_advantage_q4);
+            }
         }
     }
 
     for (auto& player : spectators) {
-        if (player->address.Equals(addr) && player->stats.last_acked_frame < ack_frame) {
+        if (player->address.Equals(addr) && ack_frame >= 0 && ack_frame <= max_spec_ack &&
+            player->stats.last_acked_frame < ack_frame) {
             player->stats.last_acked_frame = ack_frame;
         }
     }
@@ -1152,9 +1223,13 @@ void Gekko::MessageSystem::OnInputAck(NetAddress& addr, NetPacket& pkt)
 
 void Gekko::MessageSystem::OnSessionHealth(NetAddress& addr, NetPacket& pkt)
 {
+    if (!_desync_detection) {
+        return;
+    }
+
     auto body = std::get_if<SessionHealthMsg>(&pkt.body);
 
-    if (!body) {
+    if (!body || body->frame < 0) {
         return;
     }
 
@@ -1163,15 +1238,23 @@ void Gekko::MessageSystem::OnSessionHealth(NetAddress& addr, NetPacket& pkt)
 
     for (auto& player : remotes) {
         if (player->address.Equals(addr)) {
-            player->SetChecksum(frame, checksum);
+            const Frame last_added = _net_player_queue[player->handle].last_added_input;
+            if (frame > last_added + 128) {
+                break;
+            }
 
             for (auto iter = player->session_health.begin();
                 iter != player->session_health.end(); ) {
-                if (iter->first < (_net_player_queue[player->handle].last_added_input - 128)) {
+                if (iter->first < (last_added - 128)) {
                     iter = player->session_health.erase(iter);
                 } else {
                     ++iter;
                 }
+            }
+
+            if (player->session_health.size() < MAX_SESSION_HEALTH_ENTRIES ||
+                player->session_health.count(frame) != 0) {
+                player->SetChecksum(frame, checksum);
             }
             break;
         }
@@ -1209,6 +1292,13 @@ void Gekko::MessageSystem::OnNetworkHealth(NetAddress& addr, NetPacket& pkt)
             return;
         }
 
+        const u64 now = TimeSinceEpoch();
+        if (player->last_net_health_reply_time != 0 &&
+            now < player->last_net_health_reply_time + NET_HEALTH_REPLY_INTERVAL_MS) {
+            return;
+        }
+        player->last_net_health_reply_time = now;
+
         _pending_output.push(std::make_unique<NetData>());
         auto& message = _pending_output.back();
 
@@ -1224,8 +1314,17 @@ void Gekko::MessageSystem::OnNetworkHealth(NetAddress& addr, NetPacket& pkt)
         return;
     }
 
-    // else update network stats
-    u16 rtt_ms = (u16)(TimeSinceEpoch() - body->send_time);
+    const u64 now = TimeSinceEpoch();
+    if (body->send_time == 0 || now < body->send_time) {
+        return;
+    }
+
+    const u64 delta = now - body->send_time;
+    if (delta > MAX_PLAUSIBLE_RTT_MS) {
+        return;
+    }
+
+    const u16 rtt_ms = (u16)delta;
     std::vector<std::unique_ptr<Player>>* current = &remotes;
 
     for (u32 i = 0; i < 2; i++)
@@ -1296,7 +1395,7 @@ void Gekko::MessageSystem::OnDisconnectClaim(NetAddress& addr, NetPacket& pkt)
         return;
     }
 
-    if (body->start_frame < 0 || body->last_frame < body->start_frame) {
+    if (body->start_frame < 0 || body->last_frame < body->start_frame || body->last_frame == INT32_MAX) {
         return;
     }
 
@@ -1391,19 +1490,30 @@ void Gekko::MessageSystem::SendInputsToPeer(Player* peer, GekkoNetAdapter* host,
 
     // check per-peer cache
     if (peer->input_cache.IsValid(peer->stats.last_acked_frame, last_input)) {
-        // cache hit: nothing new to send, this is a pure re-send — rate limit it
         const u64 now = TimeSinceEpoch();
-        if (peer->last_input_send_time + NetStats::INPUT_RETRY_INTERVAL > now) {
+        const u64 retry_interval = (now - peer->last_progress_time_ms < NetStats::INPUT_RETRY_BACKOFF_MS)
+            ? NetStats::INPUT_RETRY_INTERVAL
+            : NetStats::INPUT_RETRY_IDLE_INTERVAL;
+        if (peer->last_input_send_time + retry_interval > now) {
             return;
         }
         for (const auto& cached_msg : peer->input_cache.packets) {
+            InputMsg stamped = cached_msg;
+            if (!spectator) {
+                stamped.ack_frame = peer->pending_ack_frame;
+                stamped.frame_advantage_q4 = peer->pending_local_adv_q4;
+                stamped.phase_waste_q8 = peer->local_phase_waste_q8;
+            }
             NetData data;
             data.addr.Copy(&peer->address);
             data.pkt.header.type = packet_type;
             data.pkt.header.magic = peer->session_magic;
-            data.pkt.body = cached_msg;
+            data.pkt.body = std::move(stamped);
 
             SendDataTo(&data, host);
+        }
+        if (!spectator) {
+            peer->needs_ack = false;
         }
         peer->last_input_send_time = now;
         return;
@@ -1460,6 +1570,12 @@ void Gekko::MessageSystem::SendInputsToPeer(Player* peer, GekkoNetAdapter* host,
 
         msg.total_size = (u16)msg.inputs.size();
         msg.input_count = input_count;
+        if (!spectator) {
+            msg.ack_frame = peer->pending_ack_frame;
+            msg.frame_advantage_q4 = peer->pending_local_adv_q4;
+            msg.phase_waste_q8 = peer->local_phase_waste_q8;
+            peer->needs_ack = false;
+        }
 
         // cache and send
         peer->input_cache.packets.push_back(msg);
@@ -1482,41 +1598,58 @@ void Gekko::MessageSystem::SendInputsToPeer(Player* peer, GekkoNetAdapter* host,
 
 void Gekko::AdvantageHistory::Init()
 {
-	_local_frame_adv = 0;
-    _remote_frame_adv = 0;
-	std::memset(_local, 0, HISTORY_SIZE * sizeof(i8));
-	std::memset(_remote, 0, HISTORY_SIZE * sizeof(i8));
+	_local_frame_adv_q4 = 0;
+	_remote_frame_adv_q4 = 0;
+	_sample_count = 0;
+	std::memset(_local, 0, HISTORY_SIZE * sizeof(i16));
+	std::memset(_remote, 0, HISTORY_SIZE * sizeof(i16));
 }
 
 void Gekko::AdvantageHistory::Update(Frame frame)
 {
 	const u32 update_frame = std::max(frame, 0);
-	_local[update_frame % HISTORY_SIZE] = _local_frame_adv;
-	_remote[update_frame % HISTORY_SIZE] = _remote_frame_adv;
+	_local[update_frame % HISTORY_SIZE] = _local_frame_adv_q4;
+	_remote[update_frame % HISTORY_SIZE] = _remote_frame_adv_q4;
+	if (_sample_count < HISTORY_SIZE) {
+		_sample_count++;
+	}
+}
+
+static f32 LowerTrimmedMeanQ4(const i16* samples, i32 count)
+{
+	if (count <= 0) {
+		return 0.f;
+	}
+
+	i16 sorted[32];
+	const i32 n = std::min(count, 32);
+	std::memcpy(sorted, samples, (size_t)n * sizeof(i16));
+	std::sort(sorted, sorted + n);
+
+	const i32 lo = n >= 8 ? n / 4 : 0;
+	const i32 hi = n >= 8 ? (n * 3) / 4 : n;
+	f32 sum = 0.f;
+	for (i32 i = lo; i < hi; i++) {
+		sum += (f32)sorted[i];
+	}
+	return (sum / (f32)(hi - lo)) / 16.f;
 }
 
 f32 Gekko::AdvantageHistory::GetAverageAdvantage()
 {
-	f32 sum_local = 0.f;
-	f32 sum_remote = 0.f;
+	const f32 avg_local = LowerTrimmedMeanQ4(_local, _sample_count);
+	const f32 avg_remote = LowerTrimmedMeanQ4(_remote, _sample_count);
 
-	for (i32 i = 0; i < HISTORY_SIZE; i++) {
-		sum_local += _local[i];
-		sum_remote += _remote[i];
-	}
-
-	f32 avg_local = sum_local / HISTORY_SIZE;
-	f32 avg_remote = sum_remote / HISTORY_SIZE;
-
-	// return the frames ahead (halved: each peer corrects its share of the gap)
 	return (avg_local - avg_remote) / 2.f;
 }
 
-void Gekko::AdvantageHistory::SetLocalAdvantage(i8 adv) {
-	_local_frame_adv = adv;
+void Gekko::AdvantageHistory::SetLocalAdvantage(i16 adv_q4)
+{
+	_local_frame_adv_q4 = adv_q4;
 }
 
-void Gekko::AdvantageHistory::SetRemoteAdvantage(i8 adv) {
-    _remote_frame_adv = adv;
+void Gekko::AdvantageHistory::SetRemoteAdvantage(i16 adv_q4)
+{
+	_remote_frame_adv_q4 = adv_q4;
 }
 

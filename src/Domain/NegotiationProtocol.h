@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Core/Config.h"
+#include "Domain/LinkProbe.h"
 
 #include <cstdint>
 
@@ -9,13 +10,10 @@ namespace GekkoAddon::Domain
 	enum class WireKind : uint8_t
 	{
 		Hello = 1,
-		Accept = 2,
-		Decline = 3
-	};
-
-	enum WireFlags : uint8_t
-	{
-		kWireFlagDesyncCheck = 1u << 0
+		Decline = 3,
+		Ping = 4,
+		Pong = 5,
+		Commit = 6
 	};
 
 #pragma pack(push, 1)
@@ -24,14 +22,25 @@ namespace GekkoAddon::Domain
 		uint32_t magic;
 		uint16_t version;
 		uint8_t kind;
-		uint8_t maxPrediction;
 		uint8_t flags;
-		uint8_t reserved[3];
 		uint64_t senderSteamId;
 		uint64_t targetSteamId;
-		uint32_t nonce;
+		uint32_t stamp;
+		uint16_t rttMs;
+		uint16_t jitterMs;
+		uint8_t samples;
+		uint8_t reserved[3];
 	};
 #pragma pack(pop)
+
+	enum WireFlags : uint8_t
+	{
+		kWireFlagHaveYourCommit = 1u << 0,
+		kWireFlagCapSdr = 1u << 1,
+		kWireFlagCapDualPath = 1u << 2,
+		kWireFlagCapSubFramePhase = 1u << 3,
+		kWireFlagCapSpectatorStream = 1u << 4
+	};
 
 	enum class LobbyPeerKnowledge : uint8_t
 	{
@@ -40,72 +49,70 @@ namespace GekkoAddon::Domain
 		MissingGekkoNet
 	};
 
-	struct NegotiatedParams
+	struct Outbox
 	{
-		int maxPrediction = 8;
-		bool desyncCheck = false;
-	};
+		static constexpr int kCapacity = 2;
 
-	struct NegotiationStep
-	{
-		bool sendPacket = false;
-		WirePacket packet = {};
-		Core::BackendMode mode = Core::BackendMode::Negotiating;
-		Core::FallbackReason fallbackReason = Core::FallbackReason::None;
-		NegotiatedParams agreed = {};
+		int count = 0;
+		WirePacket packets[kCapacity] = {};
+
+		void Push(const WirePacket& packet);
 	};
 
 	class NegotiationProtocol
 	{
 	public:
-		static constexpr uint32_t kResendIntervalMs = 100;
-		static constexpr uint32_t kLobbyKnownTimeoutMs = 4500;
-		static constexpr int kMinPrediction = 4;
-		static constexpr int kMaxPrediction = 15;
-		static constexpr int kMinTimeoutMs = 400;
-		static constexpr int kMaxTimeoutMs = 5000;
+		static constexpr uint32_t kHelloIntervalMs = 100;
+		static constexpr uint32_t kPingIntervalMs = 25;
+		static constexpr uint32_t kCommitIntervalMs = 100;
+		static constexpr int kProbeSamples = 8;
+		static constexpr uint32_t kProbeWindowMs = 1000;
+		static constexpr uint32_t kUnknownPeerTimeoutMs = 2000;
+		static constexpr uint32_t kKnownPeerTimeoutMs = 5000;
+		static constexpr uint32_t kMaxPlausibleRttMs = 2000;
 
-		void Begin(
-			uint64_t localSteamId,
-			uint64_t remoteSteamId,
-			uint32_t nonce,
-			const Core::Config& config,
-			LobbyPeerKnowledge lobbyKnowledge,
+		void Begin(uint64_t localSteamId, uint64_t remoteSteamId, bool enabled, LobbyPeerKnowledge knowledge,
 			uint32_t nowMs);
+		void SeedMeasuredPing(int rttMs);
 
-		void Reset();
-
-		NegotiationStep OnPacket(const WirePacket& packet, uint64_t fromSteamId, uint32_t nowMs);
-		NegotiationStep Tick(uint32_t nowMs, bool channel1HasTraffic);
+		Outbox OnPacket(const WirePacket& packet, uint64_t fromSteamId, uint32_t nowMs);
+		Outbox Tick(uint32_t nowMs, bool channel1HasTraffic);
 
 		Core::BackendMode Mode() const { return m_mode; }
-		Core::FallbackReason Reason() const { return m_fallbackReason; }
-		const NegotiatedParams& Agreed() const { return m_agreed; }
+		Core::FallbackReason Reason() const { return m_reason; }
+		uint8_t PeerCaps() const { return m_peerCaps; }
+		LinkQuality LocalLink() const { return m_probe.Measure(); }
+		LinkQuality AgreedLink() const { return WorstOf(m_probe.Measure(), m_peerLink); }
 
-		static bool IsValidPacket(const void* data, int size, WirePacket& out);
-		static WirePacket MakeDecline(uint64_t localSteamId, uint64_t remoteSteamId, uint32_t nonce);
+		static bool Parse(const void* data, int size, WirePacket& out);
+		static WirePacket MakeDecline(uint64_t localSteamId, uint64_t remoteSteamId);
 
 	private:
-		NegotiationStep CurrentStep() const;
-		NegotiationStep Fail(Core::FallbackReason reason);
-		NegotiationStep HandleHello(const WirePacket& packet, uint32_t nowMs);
-		NegotiationStep HandleAccept(const WirePacket& packet);
-		WirePacket BuildPacket(WireKind kind) const;
-		void ComputeAgreed(uint8_t remoteMaxPrediction, uint8_t remoteFlags);
+		bool IsFromPeer(const WirePacket& packet, uint64_t fromSteamId) const;
+		bool IsProbing(uint32_t nowMs) const;
+		bool IsSendDue(uint32_t nowMs, uint32_t intervalMs) const;
+		void MarkSent(uint32_t nowMs);
+		void Fail(Core::FallbackReason reason);
+		void OnPong(const WirePacket& packet, uint32_t nowMs);
+		void OnCommit(const WirePacket& packet);
+		void TryFinish();
+		WirePacket Build(WireKind kind) const;
+		WirePacket BuildCommit() const;
 
 		Core::BackendMode m_mode = Core::BackendMode::Idle;
-		Core::FallbackReason m_fallbackReason = Core::FallbackReason::None;
-		NegotiatedParams m_agreed = {};
+		Core::FallbackReason m_reason = Core::FallbackReason::None;
 		uint64_t m_localSteamId = 0;
 		uint64_t m_remoteSteamId = 0;
-		uint32_t m_nonce = 0;
-		int m_localMaxPrediction = 8;
-		bool m_localDesyncCheck = false;
 		uint32_t m_startedAtMs = 0;
+		uint32_t m_timeoutMs = kUnknownPeerTimeoutMs;
+		uint32_t m_heardAtMs = 0;
 		uint32_t m_lastSendAtMs = 0;
-		uint32_t m_timeoutMs = 1500;
-		bool m_sentInitial = false;
-		bool m_heardHello = false;
-		bool m_heardAccept = false;
+		bool m_sentAny = false;
+		bool m_heardPeer = false;
+		bool m_committed = false;
+		bool m_peerCommitted = false;
+		LinkProbe m_probe;
+		LinkQuality m_peerLink;
+		uint8_t m_peerCaps = 0;
 	};
 }

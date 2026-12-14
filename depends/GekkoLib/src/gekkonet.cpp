@@ -86,6 +86,11 @@ void gekko_set_input_prediction_window(GekkoSession* session, unsigned char wind
     session->SetInputPredictionWindow(window);
 }
 
+void gekko_set_save_stride(GekkoSession* session, unsigned char stride)
+{
+    session->SetSaveStride(stride);
+}
+
 void gekko_add_local_input(GekkoSession* session, int player, void* input)
 {
     session->AddLocalInput(player, input);
@@ -104,6 +109,39 @@ GekkoSessionEvent** gekko_session_events(GekkoSession* session, int* count)
 float gekko_frames_ahead(GekkoSession* session)
 {
     return session->FramesAhead();
+}
+
+void gekko_set_tick_time_us(GekkoSession* session, long long tick_time_us)
+{
+    if (session) {
+        session->SetTickTimeUs(tick_time_us);
+    }
+}
+
+int gekko_last_phase_waste_us(GekkoSession* session)
+{
+    return session ? session->LastPhaseWasteUs() : 0;
+}
+
+int gekko_remote_phase_waste_us(GekkoSession* session)
+{
+    return session ? session->RemotePhaseWasteUs() : 0;
+}
+
+float gekko_live_rtt_ms(GekkoSession* session)
+{
+    return session ? session->LiveRttMs() : 0.f;
+}
+
+float gekko_last_rtt_sample_ms(GekkoSession* session, unsigned int* out_seq)
+{
+    if (!session) {
+        if (out_seq) {
+            *out_seq = 0;
+        }
+        return 0.f;
+    }
+    return session->LastRttSampleMs(out_seq);
 }
 
 int gekko_confirmed_frame(GekkoSession* session)

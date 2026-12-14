@@ -5,7 +5,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <random>
+
+namespace
+{
+	constexpr float kAveragePingFloor = 0.5f;
+}
 
 namespace GekkoAddon::Session
 {
@@ -51,7 +55,7 @@ namespace GekkoAddon::Session
 
 		GekkoNetworkStats net = {};
 		gekko_network_stats(session, actorHandle, &net);
-		outPingMs = net.avg_ping > 0.5f
+		outPingMs = net.avg_ping > kAveragePingFloor
 			? static_cast<int32_t>(std::lround(net.avg_ping))
 			: static_cast<int32_t>(net.last_ping);
 		outKbpsSent = static_cast<int32_t>(std::lround(net.kb_sent));
@@ -70,36 +74,6 @@ namespace GekkoAddon::Session
 		outRemoteBehind = ahead > 0.0f ? static_cast<int32_t>(std::lround(ahead)) : 0;
 	}
 
-	uint32_t HashStateBytes(const uint8_t* data, uint32_t length)
-	{
-		uint32_t hash = 2166136261u;
-		uint32_t i = 0;
-
-		for (; i + 4 <= length; i += 4)
-		{
-			uint32_t word = 0;
-			memcpy(&word, data + i, sizeof(word));
-			hash ^= word;
-			hash *= 16777619u;
-			hash = (hash << 13) | (hash >> 19);
-		}
-
-		for (; i < length; ++i)
-		{
-			hash ^= data[i];
-			hash *= 16777619u;
-		}
-
-		return hash;
-	}
-
-	uint32_t NextSessionNonce()
-	{
-		std::random_device rd;
-		const uint32_t value = rd();
-		return value != 0 ? value : 1u;
-	}
-
 	void CopyBoundedInputs(void* dst, size_t dstSize, const void* src, size_t srcLen)
 	{
 		if (dst == nullptr || dstSize == 0)
@@ -111,10 +85,5 @@ namespace GekkoAddon::Session
 
 		const size_t copyBytes = (std::min)(dstSize, (std::min)(srcLen, Core::kTotalInputBytes));
 		memcpy(dst, src, copyBytes);
-	}
-
-	int ClampInputDelay(int delay)
-	{
-		return (std::max)(0, (std::min)(delay, 10));
 	}
 }

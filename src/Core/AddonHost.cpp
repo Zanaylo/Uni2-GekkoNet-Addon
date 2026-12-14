@@ -1,7 +1,9 @@
 #include "Core/AddonHost.h"
 
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 
 namespace GekkoAddon::Core
 {
@@ -13,10 +15,16 @@ namespace GekkoAddon::Core
 
 	bool AddonHost::Bind(const Uni2AddonHost* host)
 	{
-		if (host == nullptr || host->apiVersion < 3u)
+		if (host == nullptr || host->apiVersion < kMinApiVersion)
 			return false;
 
-		m_host = *host;
+		m_host = {};
+		const size_t copyBytes = host->apiVersion >= kTimingApiVersion
+			? sizeof(Uni2AddonHost)
+			: host->apiVersion >= kGameTextApiVersion
+				? offsetof(Uni2AddonHost, getDisplayTimingInfo)
+				: offsetof(Uni2AddonHost, drawGameText);
+		std::memcpy(&m_host, host, copyBytes);
 		m_bound = true;
 		return true;
 	}
@@ -105,14 +113,6 @@ namespace GekkoAddon::Core
 		return m_host.getLocalSteamId();
 	}
 
-	bool AddonHost::GetLobbyMemberData(uint64_t steamId, const char* key, char* outBuf, size_t outSize) const
-	{
-		if (!m_bound || m_host.getLobbyMemberData == nullptr)
-			return false;
-
-		return m_host.getLobbyMemberData(steamId, key, outBuf, outSize);
-	}
-
 	int AddonHost::GetConfigInt(const char* section, const char* key, int fallback) const
 	{
 		if (!m_bound || m_host.configGetInt == nullptr)
@@ -121,12 +121,13 @@ namespace GekkoAddon::Core
 		return m_host.configGetInt(section, key, fallback);
 	}
 
-	void AddonHost::SetConfigInt(const char* section, const char* key, int value) const
+	bool AddonHost::GetConfigString(const char* section, const char* key, const char* fallback, char* outBuf,
+		size_t outSize) const
 	{
-		if (!m_bound || m_host.configSetInt == nullptr)
-			return;
+		if (!m_bound || m_host.configGetString == nullptr || outBuf == nullptr || outSize == 0)
+			return false;
 
-		m_host.configSetInt(section, key, value);
+		return m_host.configGetString(section, key, fallback, outBuf, outSize);
 	}
 
 	bool AddonHost::CreateHook(void* target, void* detour, void** original, const char* label) const
@@ -145,92 +146,96 @@ namespace GekkoAddon::Core
 		m_host.setHookEnabled(target, enabled);
 	}
 
-	void AddonHost::SetOverlayBlocksInput(bool block) const
-	{
-		if (!m_bound || m_host.setOverlayBlocksInput == nullptr)
-			return;
-
-		m_host.setOverlayBlocksInput(block);
-	}
-
-	void* AddonHost::GetD3D9Device() const
-	{
-		if (!m_bound || m_host.getD3D9Device == nullptr)
-			return nullptr;
-
-		return m_host.getD3D9Device();
-	}
-
-	int AddonHost::GetRawScene() const
-	{
-		if (!m_bound)
-			return 0;
-
-		if (m_host.getRawScene != nullptr)
-			return m_host.getRawScene();
-
-		return m_host.getScene != nullptr ? m_host.getScene() : 0;
-	}
-
 	bool AddonHost::IsInMatch() const
 	{
 		return m_bound && m_host.isInMatch != nullptr && m_host.isInMatch();
 	}
 
-	bool AddonHost::IsOnline() const
-	{
-		return m_bound && m_host.isOnline != nullptr && m_host.isOnline();
-	}
-
-	bool AddonHost::IsSpectatorStoreHeld() const
-	{
-		return m_bound && m_host.apiVersion >= 3u &&
-			m_host.isSpectatorStoreHeld != nullptr && m_host.isSpectatorStoreHeld();
-	}
-
-	void AddonHost::GetNetplaySummary(
-		int& outBackend,
-		bool& outSynchronizing,
-		int& outPeerState,
-		int& outSpectators,
-		bool& outInRoom,
-		int& outRoomSize) const
-	{
-		outBackend = 0;
-		outSynchronizing = false;
-		outPeerState = -1;
-		outSpectators = 0;
-		outInRoom = false;
-		outRoomSize = 0;
-
-		if (!m_bound || m_host.getNetplaySummary == nullptr)
-			return;
-
-		m_host.getNetplaySummary(
-			&outBackend,
-			&outSynchronizing,
-			&outPeerState,
-			&outSpectators,
-			&outInRoom,
-			&outRoomSize);
-	}
-
 	void AddonHost::RegisterNetSessionProvider(Uni2QueryNetSessionFn cb, void* user) const
 	{
-		if (!m_bound || m_host.apiVersion < 3u || m_host.registerNetSessionProvider == nullptr)
+		if (!m_bound || m_host.registerNetSessionProvider == nullptr)
 			return;
 
 		m_host.registerNetSessionProvider(cb, user);
 	}
 
-	void AddonHost::RegisterConfirmedInputProvider(
-		Uni2GetConfirmedFrameFn getConfirmed,
-		Uni2ReadConfirmedInputFn readInput,
-		void* user) const
+	void AddonHost::RegisterConfirmedInputProvider(Uni2GetConfirmedFrameFn getConfirmed,
+		Uni2ReadConfirmedInputFn readInput, void* user) const
 	{
-		if (!m_bound || m_host.apiVersion < 3u || m_host.registerConfirmedInputProvider == nullptr)
+		if (!m_bound || m_host.registerConfirmedInputProvider == nullptr)
 			return;
 
 		m_host.registerConfirmedInputProvider(getConfirmed, readInput, user);
+	}
+
+	bool AddonHost::CanDrawGameText() const
+	{
+		return m_bound && m_host.apiVersion >= kGameTextApiVersion && m_host.drawGameText != nullptr;
+	}
+
+	bool AddonHost::DrawGameText(int align, int x, int y, const char* text, uint32_t colour, int layer,
+		int scale) const
+	{
+		if (!CanDrawGameText())
+			return false;
+
+		return m_host.drawGameText(align, x, y, text, colour, layer, UNI2_GAME_FONT_CURRENT, scale);
+	}
+
+	bool AddonHost::GetDisplayTimingInfo(double& outRefreshHz, int& outRefreshesPerFrame) const
+	{
+		if (!m_bound || m_host.apiVersion < kTimingApiVersion || m_host.getDisplayTimingInfo == nullptr)
+			return false;
+
+		return m_host.getDisplayTimingInfo(&outRefreshHz, &outRefreshesPerFrame);
+	}
+
+	void AddonHost::SetDisplayPhaseOffsetNs(int64_t offsetNs) const
+	{
+		if (!m_bound || m_host.apiVersion < kTimingApiVersion || m_host.setDisplayPhaseOffsetNs == nullptr)
+			return;
+
+		m_host.setDisplayPhaseOffsetNs(offsetNs);
+	}
+
+	int AddonHost::GetRoundIndex() const
+	{
+		if (!m_bound || m_host.apiVersion < kTimingApiVersion || m_host.getRoundIndex == nullptr)
+			return 0;
+
+		return m_host.getRoundIndex();
+	}
+
+	void AddonHost::SetCatchUp(bool (__stdcall* cb)(void* user), void* user) const
+	{
+		if (!m_bound || m_host.setCatchUp == nullptr)
+			return;
+
+		m_host.setCatchUp(cb, user);
+	}
+
+	void AddonHost::SetPresentSkip(bool (__stdcall* cb)(void* user), void* user) const
+	{
+		if (!m_bound || m_host.setPresentSkip == nullptr)
+			return;
+
+		m_host.setPresentSkip(cb, user);
+	}
+
+	void AddonHost::SetSessionBuilder(bool (__stdcall* cb)(void* holder, void* user), void* user) const
+	{
+		if (!m_bound || m_host.setSessionBuilder == nullptr)
+			return;
+
+		m_host.setSessionBuilder(cb, user);
+	}
+
+	bool AddonHost::AddMainMenuButton(const char* id, const char* label, const char* summary,
+		void (__stdcall* onToggle)(void*), bool (__stdcall* isOpen)(void*), void* user) const
+	{
+		if (!m_bound || m_host.addMainMenuButton == nullptr)
+			return false;
+
+		return m_host.addMainMenuButton(id, label, summary, onToggle, isOpen, user);
 	}
 }

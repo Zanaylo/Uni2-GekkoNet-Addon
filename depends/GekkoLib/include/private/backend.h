@@ -39,20 +39,22 @@ namespace Gekko {
 
 		f32 GetAverageAdvantage();
 
-		void SetLocalAdvantage(i8 adv);
+		void SetLocalAdvantage(i16 adv_q4);
 
-		void SetRemoteAdvantage(i8 adv);
+		void SetRemoteAdvantage(i16 adv_q4);
 
 	private:
-		static const i32 HISTORY_SIZE = 26;
+		static const i32 HISTORY_SIZE = 32;
 
-        i8 _local_frame_adv;
+		i16 _local_frame_adv_q4;
 
-        i8 _remote_frame_adv;
+		i16 _remote_frame_adv_q4;
 
-		i8 _local[HISTORY_SIZE];
+		i32 _sample_count;
 
-		i8 _remote[HISTORY_SIZE];
+		i16 _local[HISTORY_SIZE];
+
+		i16 _remote[HISTORY_SIZE];
 	};
 
 	class Player
@@ -121,6 +123,15 @@ namespace Gekko {
 
 		AdvantageHistory adv_history;
 
+		Frame pending_ack_frame = -1;
+		i16 pending_local_adv_q4 = 0;
+		bool needs_ack = false;
+		u8 local_phase_waste_q8 = 0;
+		u8 remote_phase_waste_q8 = 0;
+		i64 last_recv_time_us = 0;
+		u64 last_progress_time_ms = 0;
+		u64 last_net_health_reply_time = 0;
+
 	private:
         GekkoPlayerType _type;
 
@@ -135,7 +146,8 @@ namespace Gekko {
             u8 num_players,
             u32 input_size,
             u32 state_size = 0,
-            bool accept_spectator_state = false
+            bool accept_spectator_state = false,
+            bool desync_detection = false
         );
 
 		void AddInput(Frame input_frame, Handle player, u8 input[], bool remote = false);
@@ -146,7 +158,9 @@ namespace Gekko {
 
 		void HandleData(GekkoNetAdapter* host, GekkoNetResult** data, u32 length);
 
-		void SendInputAck(Handle player, Frame frame, i8 local_advantage);
+		void SendInputAck(Handle player, Frame frame, i16 local_advantage_q4, u8 phase_waste_q8 = 0);
+
+		void QueuePiggybackAck(Handle player, Frame frame, i16 local_advantage_q4, u8 phase_waste_q8);
 
 		Frame GetLastAddedInput(bool spectator = false);
 
@@ -173,6 +187,8 @@ namespace Gekko {
         void SetSpectatorState(Handle spectator, Frame frame, const u8* state, u32 state_size);
 
         bool TakeSpectatorState(Frame& frame, std::vector<u8>& state);
+
+        void SetExternalClockUs(i64 clock_us);
 
 	public:
 		std::vector<std::unique_ptr<Player>> locals;
@@ -265,6 +281,10 @@ namespace Gekko {
         const u32 MAX_PACKET_BYTES = 2048;
         const u32 MAX_DECOMPRESSED_INPUT_BYTES = 4096;
         const u32 MAX_DISCONNECT_CLAIM_FRAMES = 256;
+        const u32 MAX_SESSION_HEALTH_ENTRIES = 256;
+        const u64 NET_HEALTH_REPLY_INTERVAL_MS = 100;
+        const u64 MAX_PLAUSIBLE_RTT_MS = 2000;
+        const i16 MAX_FRAME_ADVANTAGE_Q4 = 32 * 16;
 	    const u32 NUM_TO_SYNC = 4;
 		const u8 NUM_DISCONNECT_MSGS = 5;
 
@@ -275,6 +295,8 @@ namespace Gekko {
         u32 _state_size;
 
         bool _accept_spectator_state;
+
+        bool _desync_detection;
 
 		u16 _session_magic;
 
@@ -313,5 +335,9 @@ namespace Gekko {
         std::vector<u8> _bin_buffer;
 
         u64 _last_sent_network_check;
+
+        i64 _external_clock_us = 0;
+
+        bool _has_external_clock = false;
 	};
 }

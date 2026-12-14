@@ -89,6 +89,7 @@ typedef struct GekkoNetResult {
     GekkoNetAddress addr;
     unsigned int data_len;
     void* data;
+    long long recv_time_us;
 } GekkoNetResult;
 
 typedef struct GekkoNetAdapter {
@@ -236,6 +237,8 @@ GEKKONET_API void gekko_set_runahead(GekkoSession* session, unsigned char runahe
 // a window of 0 stops predicting but still corrects earlier mispredictions.
 GEKKONET_API void gekko_set_input_prediction_window(GekkoSession* session, unsigned char window);
 
+GEKKONET_API void gekko_set_save_stride(GekkoSession* session, unsigned char stride);
+
 // hands the input of a local player to the session, once per player per frame.
 GEKKONET_API void gekko_add_local_input(GekkoSession* session, int player, void* input);
 
@@ -247,6 +250,16 @@ GEKKONET_API GekkoSessionEvent** gekko_session_events(GekkoSession* session, int
 
 // the amount of frames this session runs ahead of its slowest remote player, input delays included.
 GEKKONET_API float gekko_frames_ahead(GekkoSession* session);
+
+GEKKONET_API void gekko_set_tick_time_us(GekkoSession* session, long long tick_time_us);
+
+GEKKONET_API int gekko_last_phase_waste_us(GekkoSession* session);
+
+GEKKONET_API int gekko_remote_phase_waste_us(GekkoSession* session);
+
+GEKKONET_API float gekko_live_rtt_ms(GekkoSession* session);
+
+GEKKONET_API float gekko_last_rtt_sample_ms(GekkoSession* session, unsigned int* out_seq);
 
 // highest frame confirmed across all active players, or -1 before frame 0 is confirmed.
 GEKKONET_API int gekko_confirmed_frame(GekkoSession* session);

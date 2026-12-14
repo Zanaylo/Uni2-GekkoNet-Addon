@@ -1,14 +1,34 @@
 #include "Session/HybridSession.h"
 
-#include "Core/SteamId.h"
 #include "Domain/PacingPolicy.h"
+#include "Infra/Clock.h"
 #include "Infra/GameMemory.h"
 #include "Session/GekkoHelpers.h"
 
-#include <Windows.h>
-
 #include <algorithm>
 #include <cstring>
+
+namespace
+{
+	constexpr unsigned int kDefaultDisconnectTimeoutMs = 8000;
+	constexpr int kPlayerCount = 2;
+	constexpr int kStrideReevalFrames = 180;
+	constexpr int kMaxNegotiationPacketsPerPoll = 16;
+	constexpr int kMaxSpectatorPacketsPerPoll = 32;
+
+	const char* TransportModeText(GekkoAddon::Core::TransportMode mode)
+	{
+		switch (mode)
+		{
+		case GekkoAddon::Core::TransportMode::Sdr:
+			return "sdr";
+		case GekkoAddon::Core::TransportMode::Legacy:
+			return "legacy";
+		default:
+			return "dual";
+		}
+	}
+}
 
 namespace GekkoAddon::Session
 {
@@ -41,60 +61,66 @@ namespace GekkoAddon::Session
 		const PendingSessionContext& ctx)
 		: m_vtable(&kVTable)
 		, m_deps(&deps)
+		, m_config(ctx.config)
 		, m_callbacks(callbacks)
 		, m_localPort(localPort)
 		, m_numPlayers(numPlayers)
 		, m_inputSize(inputSize)
 		, m_localSteamId(ctx.localSteamId)
 		, m_remoteSteamId(ctx.remoteSteamId)
+		, m_lobbyId(ctx.lobbyId)
 	{
 		strncpy_s(m_gameName, game != nullptr ? game : "battle", _TRUNCATE);
 
-		Infra::ITransport& transport = *m_deps->transport;
-		transport.ClearAllowedPeers();
-		transport.AddAllowedPeer(m_remoteSteamId);
+		m_initialSpectatorCount = (std::min)(ctx.spectatorCount, Core::kMaxRoomSpectators);
+		for (int i = 0; i < m_initialSpectatorCount; ++i)
+			m_initialSpectators[i] = ctx.spectatorSteamIds[i];
 
-		for (int i = 0; i < ctx.spectatorCount && i < Core::kMaxSpectators; ++i)
-			transport.AddAllowedPeer(ctx.spectators[i]);
-
-		transport.DrainNegotiation();
-		transport.DrainGekkoChannel();
-
-		m_nonce = NextSessionNonce();
-		m_negotiation.Begin(
-			m_localSteamId,
-			m_remoteSteamId,
-			m_nonce,
-			*m_deps->config,
-			ctx.lobbyKnowledge,
-			GetTickCount());
+		m_deps->transport->SetTransportMode(m_config.transportMode);
+		m_deps->transport->SetPeer(m_remoteSteamId);
+		m_deps->transport->DrainSessionChannels();
+		m_negotiation.Begin(m_localSteamId, m_remoteSteamId, m_config.enabled, ctx.lobbyKnowledge,
+			Infra::Clock::NowMs());
+		const int measuredPing = m_deps->transport->QueryMeasuredPingMs();
+		if (measuredPing > 0)
+			m_negotiation.SeedMeasuredPing(measuredPing);
 
 		if (m_callbacks.beginGame != nullptr)
 			m_callbacks.beginGame(m_gameName);
 
-		m_deps->registry->SetActiveP2P(this);
-		m_deps->host->Log(UNI2_LOG_INFO, "GekkoNet: negotiating session with %llu (lobby=%d, spectators=%d)",
+		m_deps->registry->SetActive(this);
+		m_deps->host->Log(UNI2_LOG_INFO, "GekkoNet: negotiating with %llu (lobby knowledge %d, transport %s)",
 			static_cast<unsigned long long>(m_remoteSteamId), static_cast<int>(ctx.lobbyKnowledge),
-			ctx.spectatorCount);
+			TransportModeText(m_config.transportMode));
 	}
 
 	HybridSession::~HybridSession()
 	{
+		m_deps->host->SetDisplayPhaseOffsetNs(0);
+
+		const int confirmed = GetConfirmedFrame();
+		const Domain::SpectatorHeader leaveHdr =
+			Domain::SpectatorCodec::MakeControl(Domain::SpectatorPacketKind::Leave, m_localSteamId, confirmed);
+		for (int i = 0; i < m_initialSpectatorCount; ++i)
+			m_deps->transport->SendSpectator(m_initialSpectators[i], &leaveHdr, static_cast<int>(sizeof(leaveHdr)));
+
+		LogSummary();
+		CloseSoundRewind();
+
 		m_deps->registry->LockExclusive();
-		m_deps->registry->ClearActiveP2PIfMatches(this);
+		m_deps->registry->ClearActiveIfMatches(this);
 		DestroyGekkoSession(m_gekko, m_localGekkoHandle);
 		m_deps->registry->UnlockExclusive();
 
-		m_deps->transport->ClearAllowedPeers();
+		m_deps->transport->SetPeer(0);
 	}
 
 	int HybridSession::GetConfirmedFrame() const
 	{
-		if (m_mode != Core::BackendMode::GekkoNet || m_gekko == nullptr || !m_history.IsAllocated())
+		if (!IsGekkoActive() || !m_history.IsAllocated())
 			return -1;
 
-		const int confirmed = gekko_confirmed_frame(m_gekko);
-		return (std::min)(confirmed, m_history.MaxRecordedFrame());
+		return (std::min)(gekko_confirmed_frame(m_gekko), m_history.MaxRecordedFrame());
 	}
 
 	bool HybridSession::ReadConfirmedInput(int frame, uint8_t* out32) const
@@ -106,445 +132,76 @@ namespace GekkoAddon::Session
 	{
 		out = {};
 		out.peerSteamId = m_remoteSteamId;
-		out.players = 2;
-		out.spectators = m_spectatorCount;
+		out.players = kPlayerCount;
+		out.spectators = m_spectators.ViewerCount();
 		out.synchronizing = m_synchronizing;
-		out.isSpectator = false;
+		out.peerState = Infra::kPeerStateSyncing;
 
-		if (m_mode != Core::BackendMode::GekkoNet || m_gekko == nullptr || m_remoteGekkoHandle < 0)
-		{
-			out.peerState = Infra::kPeerStateSyncing;
+		if (!IsGekkoActive() || m_remoteGekkoHandle < 0)
 			return true;
-		}
 
-		out.peerState = m_remoteDisconnected
-			? Infra::kPeerStateDisconnected
-			: (m_synchronizing ? Infra::kPeerStateSyncing : Infra::kPeerStateRunning);
+		if (m_remoteDisconnected)
+			out.peerState = Infra::kPeerStateDisconnected;
+		else if (!m_synchronizing)
+			out.peerState = Infra::kPeerStateRunning;
 
 		ReadNetworkStats(m_gekko, m_remoteGekkoHandle, out.pingMs, out.kbpsSent);
 		ReadFrameAdvantage(m_gekko, out.localFramesBehind, out.remoteFramesBehind);
 		return true;
 	}
 
-	void HybridSession::AddActivePlayers()
+	bool HybridSession::ReadReadout(ReadoutState& out) const
 	{
-		// Add active players in strict playerNum order (1 -> handle 0, 2 -> handle 1)
-		// so P1/P2 input slots always match UNI2 regardless of addPlayer() call order.
-		int orderedPlayers[2] = { -1, -1 };
-		for (int i = 0; i < m_playerCount; ++i)
-		{
-			const Infra::GgpoPlayer& p = m_players[i];
-			if (p.type == Infra::kGgpoPlayerTypeSpectator)
-				continue;
-
-			const int slot = (p.playerNum == 1) ? 0 : (p.playerNum == 2 ? 1 : -1);
-			if (slot >= 0 && orderedPlayers[slot] < 0)
-				orderedPlayers[slot] = i;
-		}
-
-		for (int slot = 0; slot < 2; ++slot)
-		{
-			const int idx = orderedPlayers[slot];
-			if (idx < 0)
-				continue;
-
-			const Infra::GgpoPlayer& p = m_players[idx];
-			if (p.type == Infra::kGgpoPlayerTypeLocal)
-			{
-				m_localGekkoHandle = gekko_add_actor(m_gekko, GekkoLocalPlayer, nullptr);
-				m_localGgpoHandle = p.playerNum;
-				continue;
-			}
-
-			uint64_t peerId = Core::CombineSteamId(p.steamLow, p.steamHigh);
-			if (peerId == 0)
-				peerId = m_remoteSteamId;
-
-			m_deps->transport->AddAllowedPeer(peerId);
-			GekkoNetAddress addr = {};
-			addr.data = &peerId;
-			addr.size = sizeof(peerId);
-			m_remoteGekkoHandle = gekko_add_actor(m_gekko, GekkoRemotePlayer, &addr);
-			m_remoteGgpoHandle = p.playerNum;
-		}
-	}
-
-	void HybridSession::AddSpectators()
-	{
-		for (int i = 0; i < m_playerCount; ++i)
-		{
-			const Infra::GgpoPlayer& p = m_players[i];
-			if (p.type != Infra::kGgpoPlayerTypeSpectator)
-				continue;
-
-			const uint64_t peerId = Core::CombineSteamId(p.steamLow, p.steamHigh);
-			if (peerId == 0)
-				continue;
-
-			m_deps->transport->AddAllowedPeer(peerId);
-			GekkoNetAddress specAddr = {};
-			specAddr.data = const_cast<uint64_t*>(&peerId);
-			specAddr.size = sizeof(peerId);
-
-			if (gekko_add_actor(m_gekko, GekkoSpectator, &specAddr) >= 0)
-				++m_spectatorCount;
-		}
-	}
-
-	void HybridSession::ApplyInitialGekkoSettings()
-	{
-		const Core::Config& config = *m_deps->config;
-		const int effectiveDelay = config.inputDelayOverride >= 0 ? config.inputDelayOverride : m_frameDelay;
-		const int clampedDelay = ClampInputDelay(effectiveDelay);
-		gekko_set_local_delay(m_gekko, m_localGekkoHandle, static_cast<unsigned char>(clampedDelay));
-
-		if (config.runahead > 0)
-		{
-			const int clampedRunahead = (std::min)(config.runahead, 2);
-			gekko_set_runahead(m_gekko, static_cast<unsigned char>(clampedRunahead));
-		}
-
-		const unsigned int timeout = static_cast<unsigned int>(m_disconnectTimeout > 0 ? m_disconnectTimeout : 8000);
-		gekko_set_disconnect_timeout(m_gekko, timeout);
-
-		m_deps->host->Log(UNI2_LOG_INFO,
-			"GekkoNet: active vs %llu (delay=%df, maxRB=%df, runahead=%df, desync=%d, spectators=%d)",
-			static_cast<unsigned long long>(m_remoteSteamId), clampedDelay, m_agreed.maxPrediction,
-			config.runahead, m_agreed.desyncCheck ? 1 : 0, m_spectatorCount);
-		m_deps->host->ShowToast(config.showToast, UNI2_TOAST_SUCCESS,
-			"Active (delay %df, max RB %df)", clampedDelay, m_agreed.maxPrediction);
-	}
-
-	bool HybridSession::ActivateGekkoNet(const Domain::NegotiatedParams& agreed)
-	{
-		GekkoNetAdapter* const adapter = m_deps->transport->Adapter();
-		if (adapter == nullptr || !gekko_create(&m_gekko, GekkoGameSession) || m_gekko == nullptr)
+		if (!m_config.showReadout || !IsGekkoActive() || m_synchronizing)
 			return false;
 
-		m_agreed = agreed;
-
-		GekkoConfig cfg = {};
-		cfg.num_players = 2;
-		cfg.max_spectators = Core::kMaxSpectators;
-		cfg.max_input_prediction_window = static_cast<unsigned char>(agreed.maxPrediction);
-		cfg.spectator_delay = 0;
-		cfg.input_size = Core::kInputBytesPerPlayer;
-		cfg.state_size = Core::kStateBufferBytes;
-		cfg.limited_saving = false;
-		cfg.desync_detection = agreed.desyncCheck;
-		cfg.check_distance = 0;
-
-		gekko_start(m_gekko, &cfg);
-		gekko_net_adapter_set(m_gekko, adapter);
-
-		m_spectatorCount = 0;
-		m_deps->transport->ClearAllowedPeers();
-		AddActivePlayers();
-		AddSpectators();
-
-		if (m_localGekkoHandle < 0 || m_remoteGekkoHandle < 0)
-		{
-			gekko_destroy(&m_gekko);
-			m_gekko = nullptr;
-			return false;
-		}
-
-		m_history.Allocate();
-		m_mode = Core::BackendMode::GekkoNet;
-		m_processedPollEvents = 0;
-		m_synchronizing = true;
-		m_remoteConnectedNotified = false;
-		m_remoteDisconnected = false;
-
-		ApplyInitialGekkoSettings();
+		out.inputDelay = m_effectiveDelay;
+		out.rollbackFrames = m_rollbacks.Max();
+		out.runaheadFrames = m_runahead;
 		return true;
 	}
 
-	int HybridSession::ResolveLocalGekkoHandle(int ggpoHandle) const
+	int HybridSession::PeerGgpoHandle() const
 	{
-		if (ggpoHandle == m_localGgpoHandle && m_localGekkoHandle >= 0)
+		return m_remoteGgpoHandle > 0 ? m_remoteGgpoHandle : m_remoteGekkoHandle + 1;
+	}
+
+	int HybridSession::GekkoHandleFor(int ggpoHandle) const
+	{
+		if (ggpoHandle == m_localGgpoHandle)
 			return m_localGekkoHandle;
 
-		return ggpoHandle - 1;
-	}
-
-	int HybridSession::ResolveRemoteGekkoHandle(int ggpoHandle) const
-	{
-		if (ggpoHandle == m_remoteGgpoHandle && m_remoteGekkoHandle >= 0)
+		if (ggpoHandle == m_remoteGgpoHandle)
 			return m_remoteGekkoHandle;
 
-		return ggpoHandle - 1;
+		return -1;
 	}
 
-	int HybridSession::ResolveDisconnectGekkoHandle(int ggpoHandle) const
+	void HybridSession::SendAll(const Domain::Outbox& outbox) const
 	{
-		if (ggpoHandle == m_localGgpoHandle && m_localGekkoHandle >= 0)
-			return m_localGekkoHandle;
-
-		if (ggpoHandle == m_remoteGgpoHandle && m_remoteGekkoHandle >= 0)
-			return m_remoteGekkoHandle;
-
-		return ggpoHandle - 1;
+		for (int i = 0; i < outbox.count; ++i)
+			m_deps->transport->SendNegotiation(outbox.packets[i]);
 	}
 
-	void HybridSession::HandlePlayerConnected(int connectedHandle)
+	void HybridSession::PumpNegotiation(uint32_t nowMs)
 	{
-		if (connectedHandle != m_remoteGekkoHandle)
-		{
-			m_deps->host->Log(UNI2_LOG_INFO, "GekkoNet: spectator handle %d connected", connectedHandle);
-			return;
-		}
-
-		if (m_remoteConnectedNotified)
-			return;
-
-		m_remoteConnectedNotified = true;
-		const int peerHandle = m_remoteGgpoHandle > 0 ? m_remoteGgpoHandle : (connectedHandle + 1);
-		FireGgpoEvent(m_callbacks, Infra::kGgpoEventConnected, peerHandle);
-		FireGgpoEvent(m_callbacks, Infra::kGgpoEventSynchronized, peerHandle);
-
-		if (m_spectatorCount != 0 || !m_synchronizing)
-			return;
-
-		m_synchronizing = false;
-		FireGgpoEvent(m_callbacks, Infra::kGgpoEventRunning);
-		m_deps->host->Log(UNI2_LOG_INFO, "GekkoNet: peer %llu synchronized, starting battle",
-			static_cast<unsigned long long>(m_remoteSteamId));
-	}
-
-	void HybridSession::HandleSessionStarted()
-	{
-		if (!m_synchronizing)
-			return;
-
-		if (!m_remoteConnectedNotified)
-		{
-			m_remoteConnectedNotified = true;
-			const int peerHandle = m_remoteGgpoHandle > 0 ? m_remoteGgpoHandle : (m_remoteGekkoHandle + 1);
-			FireGgpoEvent(m_callbacks, Infra::kGgpoEventConnected, peerHandle);
-			FireGgpoEvent(m_callbacks, Infra::kGgpoEventSynchronized, peerHandle);
-		}
-
-		m_synchronizing = false;
-		FireGgpoEvent(m_callbacks, Infra::kGgpoEventRunning);
-		m_deps->host->Log(UNI2_LOG_INFO, "GekkoNet: session started with %d spectator(s)", m_spectatorCount);
-	}
-
-	void HybridSession::HandlePlayerDisconnected(int disconnectedHandle)
-	{
-		// Spectator drops must never disconnect the active players.
-		if (disconnectedHandle != m_remoteGekkoHandle)
-		{
-			m_deps->host->Log(UNI2_LOG_INFO, "GekkoNet: spectator handle %d disconnected", disconnectedHandle);
-			return;
-		}
-
-		m_remoteDisconnected = true;
-
-		if (disconnectedHandle >= 0 && disconnectedHandle < 2)
-			m_disconnectFlags |= (1 << disconnectedHandle);
-
-		const int peerHandle = m_remoteGgpoHandle > 0 ? m_remoteGgpoHandle : (disconnectedHandle + 1);
-		FireGgpoEvent(m_callbacks, Infra::kGgpoEventDisconnected, peerHandle);
-		m_deps->host->Log(UNI2_LOG_WARN, "GekkoNet: peer handle %d disconnected", disconnectedHandle + 1);
-	}
-
-	void HybridSession::HandleSessionEvent(const GekkoSessionEvent& ev)
-	{
-		switch (ev.type)
-		{
-		case GekkoPlayerSyncing:
-			if (ev.data.syncing.handle != m_remoteGekkoHandle)
-				return;
-
-			FireGgpoEvent(m_callbacks, Infra::kGgpoEventSynchronizing,
-				m_remoteGgpoHandle > 0 ? m_remoteGgpoHandle : (ev.data.syncing.handle + 1),
-				ev.data.syncing.current, ev.data.syncing.max);
-			return;
-
-		case GekkoPlayerConnected:
-			HandlePlayerConnected(ev.data.connected.handle);
-			return;
-
-		case GekkoSessionStarted:
-			HandleSessionStarted();
-			return;
-
-		case GekkoPlayerDisconnected:
-			HandlePlayerDisconnected(ev.data.disconnected.handle);
-			return;
-
-		case GekkoDesyncDetected:
-			++m_desyncCount;
-			m_deps->host->Log(UNI2_LOG_ERROR, "GekkoNet: DESYNC at frame %d (local=0x%08x remote=0x%08x)",
-				ev.data.desynced.frame, ev.data.desynced.local_checksum, ev.data.desynced.remote_checksum);
-
-			if (m_desyncCount == 1)
-			{
-				m_deps->host->ShowToast(m_deps->config->showToast, UNI2_TOAST_WARNING,
-					"Desync detected at frame %d", ev.data.desynced.frame);
-			}
-			return;
-
-		default:
-			return;
-		}
-	}
-
-	void HybridSession::ProcessSessionEvents(bool fromUpdateSession)
-	{
-		if (m_gekko == nullptr)
-			return;
-
-		int count = 0;
-		GekkoSessionEvent** const events = gekko_session_events(m_gekko, &count);
-		const int startIndex = fromUpdateSession ? 0 : m_processedPollEvents;
-
-		if (fromUpdateSession)
-			m_processedPollEvents = 0;
-
-		for (int i = startIndex; i < count; ++i)
-		{
-			if (events[i] != nullptr)
-				HandleSessionEvent(*events[i]);
-		}
-
-		if (!fromUpdateSession)
-			m_processedPollEvents = count;
-	}
-
-	void HybridSession::ExecuteSave(const GekkoGameEvent::GekkoEventData::GekkoSave& save)
-	{
-		if (save.state == nullptr || save.state_len == nullptr)
-			return;
-
-		uint32_t written = 0;
-
-		if (m_deps->fnSerializeState != nullptr)
-		{
-			void* dummyPtr = save.state;
-			const int bytes = m_deps->fnSerializeState(1, save.state, &dummyPtr);
-
-			if (bytes > 0 && static_cast<uint32_t>(bytes) <= Core::kStateBufferBytes)
-			{
-				written = static_cast<uint32_t>(bytes);
-				const uint32_t savedFrames = m_deps->host->ReadDwordRva(Infra::GameOffsets::kGgpoSavedFrames);
-				m_deps->host->WriteDwordRva(Infra::GameOffsets::kGgpoSavedFrames, savedFrames + 1);
-			}
-		}
-
-		if (written == 0 && m_callbacks.saveGameState != nullptr)
-		{
-			unsigned char* buf = nullptr;
-			int len = 0;
-			int checksum = 0;
-
-			if (m_callbacks.saveGameState(&buf, &len, &checksum, save.frame) && buf != nullptr && len > 0)
-			{
-				written = static_cast<uint32_t>((std::min)(static_cast<uint32_t>(len), Core::kStateBufferBytes));
-				memcpy(save.state, buf, written);
-
-				if (m_callbacks.freeBuffer != nullptr)
-					m_callbacks.freeBuffer(buf);
-			}
-		}
-
-		*save.state_len = written;
-
-		if (save.checksum != nullptr)
-			*save.checksum = (m_agreed.desyncCheck && written > 0) ? HashStateBytes(save.state, written) : 0u;
-	}
-
-	void HybridSession::ExecuteLoad(const GekkoGameEvent::GekkoEventData::GekkoLoad& load)
-	{
-		if (m_callbacks.loadGameState == nullptr || load.state == nullptr || load.state_len == 0)
-			return;
-
-		const int currentNetFrame = static_cast<int>(m_deps->host->ReadDwordRva(Infra::GameOffsets::kNetplayFrame));
-		const int framesRolledBack = (std::max)(0, currentNetFrame - (load.frame + 1));
-		const uint32_t rollbacksBefore = m_deps->host->ReadDwordRva(Infra::GameOffsets::kRollbackCount);
-
-		m_callbacks.loadGameState(load.state, static_cast<int>(load.state_len), framesRolledBack);
-
-		// load_game_state increments kRollbackCount unconditionally; don't inflate it on runahead rewinds.
-		if (framesRolledBack == 0)
-			m_deps->host->WriteDwordRva(Infra::GameOffsets::kRollbackCount, rollbacksBefore);
-	}
-
-	void HybridSession::RunResimAdvance(const GekkoGameEvent::GekkoEventData::GekkoAdvance& adv)
-	{
-		CopyBoundedInputs(m_resimInputs, sizeof(m_resimInputs), adv.inputs, adv.input_len);
-		m_inResimAdvance = true;
-
-		if (m_callbacks.advanceFrame != nullptr)
-			m_callbacks.advanceFrame(0);
-
-		m_inResimAdvance = false;
-	}
-
-	void HybridSession::ApplySmoothPacing()
-	{
-		if (!m_deps->config->smoothPacing || m_gekko == nullptr || m_synchronizing)
-			return;
-
-		const uint32_t now = GetTickCount();
-		const Domain::PacingDecision decision = Domain::PacingPolicy::Evaluate(
-			gekko_frames_ahead(m_gekko), now, m_lastStallMs);
-
-		if (decision.kind == Domain::PacingActionKind::None)
-			return;
-
-		if (decision.kind == Domain::PacingActionKind::StallFrame)
-		{
-			m_lastStallMs = now;
-			Infra::GameMemory::TriggerTimeSyncStall(*m_deps->host);
-			return;
-		}
-
-		Infra::FrameWaitClock clock = {};
-		if (!Infra::GameMemory::ReadFrameWaitClock(*m_deps->host, clock))
-			return;
-
-		// Shift the frame-wait anchor slightly later so the local 60 Hz clock slows smoothly without dropping a frame.
-		const int64_t deltaTicks = Domain::PacingPolicy::ComputeDeltaTicks(decision.nudgeMs, clock.frequency);
-		if (deltaTicks > 0)
-			Infra::GameMemory::WriteFrameWaitStart(*m_deps->host, clock.startTicks + deltaTicks);
-	}
-
-	void HybridSession::PumpNegotiationTraffic()
-	{
-		Domain::WirePacket pkt = {};
+		Domain::WirePacket packet = {};
 		uint64_t sender = 0;
-		const uint32_t now = GetTickCount();
 
-		while (m_deps->transport->ReceiveNegotiation(pkt, sender))
+		for (int n = 0; n < kMaxNegotiationPacketsPerPoll; ++n)
 		{
-			const Domain::NegotiationStep step = m_negotiation.OnPacket(pkt, sender, now);
-			if (step.sendPacket)
-				m_deps->transport->SendNegotiation(m_remoteSteamId, step.packet);
+			if (!m_deps->transport->ReceiveNegotiation(packet, sender))
+				break;
+
+			SendAll(m_negotiation.OnPacket(packet, sender, nowMs));
 		}
 	}
 
 	bool HybridSession::TickNegotiation()
 	{
-		PumpNegotiationTraffic();
-
-		if (m_negotiation.Mode() == Core::BackendMode::Negotiating)
-		{
-			const bool ch1HasPacket = m_deps->transport->HasChannel1Packet();
-			const Domain::NegotiationStep step = m_negotiation.Tick(GetTickCount(), ch1HasPacket);
-			if (step.sendPacket)
-				m_deps->transport->SendNegotiation(m_remoteSteamId, step.packet);
-		}
-
-		if (m_negotiation.Mode() == Core::BackendMode::GekkoNet)
-		{
-			if (ActivateGekkoNet(m_negotiation.Agreed()))
-				return true;
-
-			FallbackToPeer2Peer(this, Core::FallbackReason::InitFailed);
-			return false;
-		}
+		const uint32_t now = Infra::Clock::NowMs();
+		PumpNegotiation(now);
+		SendAll(m_negotiation.Tick(now, m_deps->transport->HasGgpoTraffic()));
 
 		if (m_negotiation.Mode() == Core::BackendMode::FallbackGgpo)
 		{
@@ -552,13 +209,587 @@ namespace GekkoAddon::Session
 			return false;
 		}
 
+		if (m_negotiation.Mode() != Core::BackendMode::GekkoNet)
+			return true;
+
+		if (ActivateGekkoNet())
+			return true;
+
+		FallbackToPeer2Peer(this, Core::FallbackReason::InitFailed);
+		return false;
+	}
+
+	bool HybridSession::AddActors()
+	{
+		const Infra::GgpoPlayer* bySlot[kPlayerCount] = {};
+		for (int i = 0; i < m_playerCount; ++i)
+		{
+			const Infra::GgpoPlayer& player = m_players[i];
+			const int slot = player.playerNum - 1;
+			if (player.type == Infra::kGgpoPlayerTypeSpectator || slot < 0 || slot >= kPlayerCount)
+				continue;
+
+			if (bySlot[slot] == nullptr)
+				bySlot[slot] = &player;
+		}
+
+		// GekkoNet hands out handles in the order actors are added; adding by playerNum keeps P1/P2 input slots aligned with UNI2.
+		for (const Infra::GgpoPlayer* player : bySlot)
+		{
+			if (player == nullptr)
+				return false;
+
+			if (player->type == Infra::kGgpoPlayerTypeLocal)
+			{
+				m_localGekkoHandle = gekko_add_actor(m_gekko, GekkoLocalPlayer, nullptr);
+				m_localGgpoHandle = player->playerNum;
+				continue;
+			}
+
+			GekkoNetAddress address = {};
+			address.data = &m_remoteSteamId;
+			address.size = sizeof(m_remoteSteamId);
+			m_remoteGekkoHandle = gekko_add_actor(m_gekko, GekkoRemotePlayer, &address);
+			m_remoteGgpoHandle = player->playerNum;
+		}
+
+		return m_localGekkoHandle >= 0 && m_remoteGekkoHandle >= 0;
+	}
+
+	bool HybridSession::ActivateGekkoNet()
+	{
+		GekkoNetAdapter* const adapter = m_deps->transport->Adapter();
+		if (adapter == nullptr || !gekko_create(&m_gekko, GekkoGameSession) || m_gekko == nullptr)
+			return false;
+
+		m_link = m_negotiation.AgreedLink();
+		m_tuning = Domain::AutoTuning::ForLink(m_link);
+		m_effectiveDelay = Domain::AutoTuning::ResolveDelay(m_config.inputDelay, m_tuning);
+		m_tuning.predictionWindow = Domain::AutoTuning::ResolvePredictionWindow(m_link, m_effectiveDelay);
+		m_runahead = Domain::AutoTuning::ResolveRunahead(m_config.runahead, m_link, m_effectiveDelay);
+		m_inputDelay = m_effectiveDelay + m_runahead;
+
+		GekkoConfig cfg = {};
+		cfg.num_players = kPlayerCount;
+		cfg.max_spectators = 0;
+		cfg.max_input_prediction_window = static_cast<unsigned char>(Domain::AutoTuning::kMaxWindow);
+		cfg.input_size = Core::kInputBytesPerPlayer;
+		cfg.state_size = Core::kStateBufferBytes;
+		cfg.limited_saving = false;
+		// UNI2's saved state carries local-only pointers that differ between machines from frame 0.
+		cfg.desync_detection = false;
+
+		gekko_start(m_gekko, &cfg);
+		gekko_net_adapter_set(m_gekko, adapter);
+
+		if (!AddActors())
+		{
+			DestroyGekkoSession(m_gekko, -1);
+			return false;
+		}
+
+		m_history.Allocate();
+		m_rollbacks.Reset();
+		m_profile.Reset();
+		m_pacer.Reset(m_link.rttMs);
+		m_saveStride = m_config.saveStride == Core::kAutoSaveStride
+			? Core::kDefaultSaveStride
+			: std::clamp(m_config.saveStride, 1, 4);
+		m_lastRttSampleSeq = 0;
+		m_lastStrideCheckFrame = 0;
+		m_lastRollbackCount = 0;
+		m_lastStallCount = 0;
+		m_adaptive.Reset(m_effectiveDelay, m_tuning.predictionWindow, m_config.inputDelay == Core::kAutoInputDelay);
+		m_phaseAligner.Reset();
+
+		if (m_config.phaseAlign)
+		{
+			double refreshHz = 60.0;
+			int refreshesPerFrame = 1;
+			if (m_deps->host->GetDisplayTimingInfo(refreshHz, refreshesPerFrame))
+			{
+				const bool isLeader = m_localSteamId < m_remoteSteamId;
+				m_phaseAligner.ConfigureDisplay(refreshHz, refreshesPerFrame, isLeader);
+			}
+		}
+
+		m_spectators.Reset(m_localSteamId);
+		const uint32_t nowMs = Infra::Clock::NowMs();
+		for (int i = 0; i < m_initialSpectatorCount; ++i)
+			m_spectators.AddViewer(m_initialSpectators[i], nowMs);
+
+		m_mode = Core::BackendMode::GekkoNet;
+		ApplyTuning();
 		return true;
+	}
+
+	void HybridSession::ApplyTuning()
+	{
+		gekko_set_local_delay(m_gekko, m_localGekkoHandle, static_cast<unsigned char>(m_inputDelay));
+		if (m_runahead > 0)
+			gekko_set_runahead(m_gekko, static_cast<unsigned char>(m_runahead));
+		gekko_set_save_stride(m_gekko, m_saveStride);
+		gekko_set_input_prediction_window(m_gekko, static_cast<unsigned char>(m_tuning.predictionWindow));
+		gekko_set_disconnect_timeout(m_gekko,
+			m_disconnectTimeout > 0 ? static_cast<unsigned int>(m_disconnectTimeout) : kDefaultDisconnectTimeoutMs);
+
+		const bool manualDelay = m_config.inputDelay != Core::kAutoInputDelay;
+		m_deps->host->Log(UNI2_LOG_INFO,
+			"GekkoNet: on vs %llu, round trip %d ms (jitter %d, %d samples), delay %dF (%s), runahead %d, "
+			"save stride %d, window %d, transport %s, phase align %s, spectators %d",
+			static_cast<unsigned long long>(m_remoteSteamId), m_link.rttMs, m_link.jitterMs, m_link.samples,
+			m_effectiveDelay, manualDelay ? "manual" : "auto", m_runahead, m_saveStride,
+			m_tuning.predictionWindow, TransportModeText(m_config.transportMode),
+			m_phaseAligner.IsActive() ? "on" : "off", m_spectators.ViewerCount());
+		m_deps->host->ShowToast(m_config.showToast, UNI2_TOAST_SUCCESS, "On: delay %dF, ping %d ms",
+			m_effectiveDelay, m_link.rttMs);
+	}
+
+	void HybridSession::PollGekko()
+	{
+		PumpNegotiation(Infra::Clock::NowMs());
+
+		if (m_synchronizing && m_deps->transport->HasGgpoTraffic())
+		{
+			FallbackToPeer2Peer(this, Core::FallbackReason::Channel1GgpoTraffic);
+			return;
+		}
+
+		try
+		{
+			gekko_set_tick_time_us(m_gekko, m_deps->transport->NowUs());
+			gekko_network_poll(m_gekko);
+			ProcessSessionEvents(false);
+		}
+		catch (...)
+		{
+		}
+
+		PumpSpectators();
+	}
+
+	bool HybridSession::IsAuthorizedSpectator(uint64_t senderSteamId) const
+	{
+		if (senderSteamId == 0 || senderSteamId == m_localSteamId || senderSteamId == m_remoteSteamId)
+			return false;
+
+		for (int i = 0; i < m_initialSpectatorCount; ++i)
+		{
+			if (m_initialSpectators[i] == senderSteamId)
+				return true;
+		}
+
+		return m_lobbyId != 0 && m_deps->transport->IsLobbyMember(m_lobbyId, senderSteamId);
+	}
+
+	void HybridSession::PumpSpectators()
+	{
+		if (!IsGekkoActive() || m_synchronizing)
+			return;
+
+		const uint32_t nowMs = Infra::Clock::NowMs();
+		const int confirmed = GetConfirmedFrame();
+
+		uint32_t bytes = 0;
+		uint64_t sender = 0;
+		for (int n = 0; n < kMaxSpectatorPacketsPerPoll; ++n)
+		{
+			if (!m_deps->transport->ReceiveSpectator(m_spectatorRxBuf, sizeof(m_spectatorRxBuf), bytes, sender))
+				break;
+
+			if (!IsAuthorizedSpectator(sender))
+				continue;
+
+			m_spectatorOut.clear();
+			if (m_spectators.OnPacket(m_spectatorRxBuf, bytes, sender, nowMs, confirmed, m_spectatorOut))
+			{
+				for (const auto& pkt : m_spectatorOut)
+				{
+					m_deps->transport->SendSpectator(
+						pkt.targetSteamId, pkt.bytes.data(), static_cast<int>(pkt.bytes.size()));
+				}
+			}
+		}
+
+		if (m_spectators.ViewerCount() == 0 || confirmed < 0)
+			return;
+
+		m_spectatorOut.clear();
+		m_spectators.Pump(m_history, confirmed, nowMs, m_spectatorOut);
+		for (const auto& pkt : m_spectatorOut)
+		{
+			m_deps->transport->SendSpectator(
+				pkt.targetSteamId, pkt.bytes.data(), static_cast<int>(pkt.bytes.size()));
+		}
+	}
+
+	void HybridSession::UpdateAdaptiveState()
+	{
+		unsigned int rttSeq = 0;
+		const float rawRtt = gekko_last_rtt_sample_ms(m_gekko, &rttSeq);
+		if (rttSeq != m_lastRttSampleSeq && rawRtt > 0.0f)
+		{
+			m_lastRttSampleSeq = rttSeq;
+			m_adaptive.AddRttSampleMs(rawRtt);
+			const int recommendedWindow = m_adaptive.RecommendedWindow(m_effectiveDelay);
+			if (recommendedWindow != m_tuning.predictionWindow)
+			{
+				m_tuning.predictionWindow = recommendedWindow;
+				gekko_set_input_prediction_window(m_gekko, static_cast<unsigned char>(recommendedWindow));
+			}
+		}
+
+		if (m_config.roundDelayAdapt && m_config.inputDelay == Core::kAutoInputDelay)
+		{
+			const int roundIndex = m_deps->host->GetRoundIndex();
+			const int newDelay = m_adaptive.EvaluateRoundBoundaryDelay(roundIndex);
+			if (newDelay != m_effectiveDelay)
+			{
+				m_effectiveDelay = newDelay;
+				m_inputDelay = m_effectiveDelay + m_runahead;
+				gekko_set_local_delay(m_gekko, m_localGekkoHandle, static_cast<unsigned char>(m_inputDelay));
+				m_deps->host->Log(UNI2_LOG_INFO,
+					"GekkoNet: round %d delay adapted to %dF (RTT P50=%.0f ms, P99=%.0f ms)",
+					roundIndex, m_effectiveDelay, m_adaptive.MedianRttMs(), m_adaptive.TailP99RttMs());
+			}
+		}
+
+		if (m_config.saveStride == Core::kAutoSaveStride &&
+			m_stats.liveFrames - m_lastStrideCheckFrame >= kStrideReevalFrames)
+		{
+			m_lastStrideCheckFrame = m_stats.liveFrames;
+			GekkoRollbackStats rb = {};
+			gekko_rollback_stats(m_gekko, &rb);
+			const double rbRate = m_stats.liveFrames > 0
+				? static_cast<double>(rb.total_count) / static_cast<double>(m_stats.liveFrames)
+				: 0.10;
+			const int optimalStride = m_profile.RecommendedSaveStrideForRate(rbRate, 4);
+			if (optimalStride != m_saveStride)
+			{
+				m_saveStride = optimalStride;
+				gekko_set_save_stride(m_gekko, static_cast<unsigned char>(m_saveStride));
+			}
+		}
+	}
+
+	void HybridSession::UpdatePhaseAlignment()
+	{
+		const int localWasteUs = gekko_last_phase_waste_us(m_gekko);
+		const int remoteWasteUs = gekko_remote_phase_waste_us(m_gekko);
+		if (localWasteUs >= 0)
+			m_profile.phaseWasteUs.Add(static_cast<uint32_t>(localWasteUs));
+
+		if (!m_phaseAligner.IsActive())
+			return;
+
+		m_phaseAligner.AddSample(localWasteUs, remoteWasteUs, static_cast<double>(m_link.jitterMs));
+		const int64_t offsetNs = m_phaseAligner.StepOffsetNs();
+		m_deps->host->SetDisplayPhaseOffsetNs(offsetNs);
+	}
+
+	void HybridSession::ProcessSessionEvents(bool fromUpdateSession)
+	{
+		int count = 0;
+		GekkoSessionEvent** const events = gekko_session_events(m_gekko, &count);
+		const int startIndex = fromUpdateSession ? 0 : m_processedPollEvents;
+
+		for (int i = startIndex; i < count; ++i)
+		{
+			if (events[i] != nullptr)
+				HandleSessionEvent(*events[i]);
+		}
+
+		m_processedPollEvents = fromUpdateSession ? 0 : count;
+	}
+
+	void HybridSession::HandleSessionEvent(const GekkoSessionEvent& ev)
+	{
+		switch (ev.type)
+		{
+		case GekkoPlayerSyncing:
+			if (ev.data.syncing.handle == m_remoteGekkoHandle)
+			{
+				FireGgpoEvent(m_callbacks, Infra::kGgpoEventSynchronizing, PeerGgpoHandle(),
+					ev.data.syncing.current, ev.data.syncing.max);
+			}
+			return;
+
+		case GekkoPlayerConnected:
+			if (ev.data.connected.handle != m_remoteGekkoHandle)
+				return;
+
+			NotifyPeerSynchronized();
+			MarkRunning();
+			return;
+
+		case GekkoSessionStarted:
+			NotifyPeerSynchronized();
+			MarkRunning();
+			return;
+
+		case GekkoPlayerDisconnected:
+			if (ev.data.disconnected.handle == m_remoteGekkoHandle)
+				HandlePeerDisconnected();
+			return;
+
+		default:
+			return;
+		}
+	}
+
+	void HybridSession::NotifyPeerSynchronized()
+	{
+		if (m_peerNotified)
+			return;
+
+		m_peerNotified = true;
+		FireGgpoEvent(m_callbacks, Infra::kGgpoEventConnected, PeerGgpoHandle());
+		FireGgpoEvent(m_callbacks, Infra::kGgpoEventSynchronized, PeerGgpoHandle());
+	}
+
+	void HybridSession::MarkRunning()
+	{
+		if (!m_synchronizing)
+			return;
+
+		m_synchronizing = false;
+		FireGgpoEvent(m_callbacks, Infra::kGgpoEventRunning);
+		m_deps->host->Log(UNI2_LOG_INFO, "GekkoNet: synchronized with %llu, battle running",
+			static_cast<unsigned long long>(m_remoteSteamId));
+	}
+
+	void HybridSession::HandlePeerDisconnected()
+	{
+		if (m_remoteDisconnected)
+			return;
+
+		m_remoteDisconnected = true;
+		m_disconnectFlags |= 1 << m_remoteGekkoHandle;
+		FireGgpoEvent(m_callbacks, Infra::kGgpoEventDisconnected, PeerGgpoHandle());
+		m_deps->host->Log(UNI2_LOG_WARN, "GekkoNet: lost %llu", static_cast<unsigned long long>(m_remoteSteamId));
+	}
+
+	bool HybridSession::RunGameEvents(bool stopAtLiveAdvance)
+	{
+		while (m_nextEventIndex < m_eventCount)
+		{
+			GekkoGameEvent* const ev = m_events[m_nextEventIndex++];
+			if (ev == nullptr)
+				continue;
+
+			if (ev->type == GekkoSaveEvent)
+			{
+				ExecuteSave(ev->data.save);
+				continue;
+			}
+
+			if (ev->type == GekkoLoadEvent)
+			{
+				ExecuteLoad(ev->data.load);
+				continue;
+			}
+
+			if (ev->type != GekkoAdvanceEvent)
+				continue;
+
+			const GekkoGameEvent::GekkoEventData::GekkoAdvance& adv = ev->data.adv;
+			m_history.Record(adv.frame, adv.inputs,
+				static_cast<uint32_t>((std::min)(static_cast<size_t>(adv.input_len), Core::kTotalInputBytes)));
+
+			if (!stopAtLiveAdvance || adv.rolling_back || adv.running_ahead)
+			{
+				RunResimAdvance(adv);
+				continue;
+			}
+
+			m_lastSavedBuffer = nullptr;
+			m_lastSavedLength = 0;
+			CloseSoundRewind();
+			CopyBoundedInputs(m_liveInputs, sizeof(m_liveInputs), adv.inputs, adv.input_len);
+			m_hasLiveInputs = true;
+			return true;
+		}
+
+		CloseSoundRewind();
+		return false;
+	}
+
+	void HybridSession::CloseSoundRewind()
+	{
+		// Stock Sync::AdjustSimulation (0x0a57a0 in 1.43) calls this slot after re-simulating; UNI2 resets its sound manager there.
+		if (m_soundRewind.Close() && m_callbacks.logGameState != nullptr)
+			m_callbacks.logGameState();
+	}
+
+	uint32_t HybridSession::SerializeState(unsigned char* buffer, int frame) const
+	{
+		const int64_t startUs = m_deps->transport->NowUs();
+		uint32_t resultBytes = 0;
+
+		if (m_deps->fnSerializeState != nullptr)
+		{
+			void* written = buffer;
+			const int bytes = m_deps->fnSerializeState(1, buffer, &written);
+			if (bytes > 0 && static_cast<uint32_t>(bytes) <= Core::kStateBufferBytes)
+			{
+				Infra::GameMemory::CountSavedFrame(*m_deps->host);
+				resultBytes = static_cast<uint32_t>(bytes);
+			}
+		}
+
+		if (resultBytes == 0 && m_callbacks.saveGameState != nullptr)
+		{
+			unsigned char* saved = nullptr;
+			int length = 0;
+			int checksum = 0;
+			if (m_callbacks.saveGameState(&saved, &length, &checksum, frame) && saved != nullptr && length > 0)
+			{
+				resultBytes = (std::min)(static_cast<uint32_t>(length), Core::kStateBufferBytes);
+				memcpy(buffer, saved, resultBytes);
+
+				if (m_callbacks.freeBuffer != nullptr)
+					m_callbacks.freeBuffer(saved);
+			}
+		}
+
+		const int64_t elapsedUs = m_deps->transport->NowUs() - startUs;
+		if (resultBytes > 0 && elapsedUs >= 0)
+			m_profile.saveUs.Add(static_cast<uint32_t>(elapsedUs));
+
+		return resultBytes;
+	}
+
+	void HybridSession::ExecuteSave(const GekkoGameEvent::GekkoEventData::GekkoSave& save)
+	{
+		if (save.state == nullptr || save.state_len == nullptr)
+			return;
+
+		// Runahead issues a save right after the real frame's save with no simulation between them.
+		if (m_lastSavedBuffer != nullptr && m_lastSavedLength > 0 && save.state != m_lastSavedBuffer)
+		{
+			memcpy(save.state, m_lastSavedBuffer, m_lastSavedLength);
+			*save.state_len = m_lastSavedLength;
+		}
+		else
+		{
+			const uint32_t bytes = SerializeState(save.state, save.frame);
+			*save.state_len = bytes;
+			m_lastSavedBuffer = bytes > 0 ? save.state : nullptr;
+			m_lastSavedLength = bytes;
+		}
+
+		if (save.checksum != nullptr)
+			*save.checksum = 0;
+	}
+
+	void HybridSession::ExecuteLoad(const GekkoGameEvent::GekkoEventData::GekkoLoad& load)
+	{
+		m_lastSavedBuffer = nullptr;
+		m_lastSavedLength = 0;
+
+		if (m_callbacks.loadGameState == nullptr || load.state == nullptr || load.state_len == 0)
+			return;
+
+		const int64_t startUs = m_deps->transport->NowUs();
+		const int currentFrame = Infra::GameMemory::ReadNetplayFrame(*m_deps->host);
+		const int framesRolledBack = Domain::SoundRewind::FramesRolledBack(currentFrame, load.frame, m_runahead);
+		m_callbacks.loadGameState(load.state, static_cast<int>(load.state_len), framesRolledBack);
+		const int64_t elapsedUs = m_deps->transport->NowUs() - startUs;
+		if (elapsedUs >= 0)
+			m_profile.loadUs.Add(static_cast<uint32_t>(elapsedUs));
+		m_soundRewind.OpenedByLoad();
+	}
+
+	void HybridSession::RunResimAdvance(const GekkoGameEvent::GekkoEventData::GekkoAdvance& adv)
+	{
+		m_lastSavedBuffer = nullptr;
+		m_lastSavedLength = 0;
+		CopyBoundedInputs(m_resimInputs, sizeof(m_resimInputs), adv.inputs, adv.input_len);
+
+		// Only the first runahead tick of a session gets here with no load before it.
+		if (!m_soundRewind.IsOpen())
+		{
+			Infra::GameMemory::OpenSoundRewind(*m_deps->host, Domain::SoundRewind::SimFrameBefore(adv.frame, m_runahead));
+			m_soundRewind.OpenedDirectly();
+		}
+
+		m_inResimAdvance = true;
+
+		const int64_t startUs = m_deps->transport->NowUs();
+		if (m_callbacks.advanceFrame != nullptr)
+			m_callbacks.advanceFrame(0);
+		const int64_t elapsedUs = m_deps->transport->NowUs() - startUs;
+		if (elapsedUs >= 0)
+			m_profile.advanceUs.Add(static_cast<uint32_t>(elapsedUs));
+
+		m_inResimAdvance = false;
+	}
+
+	void HybridSession::TrackRollbacks()
+	{
+		GekkoRollbackStats stats = {};
+		gekko_rollback_stats(m_gekko, &stats);
+
+		const bool rolledBack = stats.total_count != m_lastRollbackCount;
+		m_lastRollbackCount = stats.total_count;
+		m_rollbacks.Push(rolledBack ? static_cast<int>(stats.last_frames) : 0);
+
+		if (stats.total_stalls != m_lastStallCount)
+		{
+			m_lastStallCount = stats.total_stalls;
+			m_adaptive.NotifyStall();
+			const int recWin = m_adaptive.RecommendedWindow(m_effectiveDelay);
+			if (recWin > m_tuning.predictionWindow)
+			{
+				m_tuning.predictionWindow = recWin;
+				gekko_set_input_prediction_window(m_gekko, static_cast<unsigned char>(recWin));
+			}
+		}
+	}
+
+	void HybridSession::LogSummary() const
+	{
+		if (m_gekko == nullptr)
+			return;
+
+		GekkoRollbackStats rollbacks = {};
+		gekko_rollback_stats(m_gekko, &rollbacks);
+
+		uint32_t primaryWins = 0;
+		uint32_t secondaryWins = 0;
+		uint32_t duplicates = 0;
+		m_deps->transport->QueryPathStats(primaryWins, secondaryWins, duplicates);
+
+		m_deps->host->Log(UNI2_LOG_INFO,
+			"GekkoNet: session end vs %llu: %d frames, %u rollbacks (avg %.1f, max %u), %u stalls, "
+			"%d pace holds (drift %.3f F/s), delay %dF, runahead %d, stride %d, window %d, "
+			"RTT init=%d P50=%.0f P99=%.0f ms, paths direct=%u sdr=%u dup=%u, specTx=%llu B",
+			static_cast<unsigned long long>(m_remoteSteamId), m_stats.liveFrames, rollbacks.total_count,
+			rollbacks.avg_frames, rollbacks.max_frames, rollbacks.total_stalls, m_stats.pacedFrames,
+			m_pacer.EstimatedDriftFps(), m_effectiveDelay, m_runahead, m_saveStride,
+			m_tuning.predictionWindow, m_link.rttMs, m_adaptive.MedianRttMs(), m_adaptive.TailP99RttMs(),
+			primaryWins, secondaryWins, duplicates, static_cast<unsigned long long>(m_spectators.BytesSent()));
+
+		const double denom = m_stats.liveFrames > 0 ? static_cast<double>(m_stats.liveFrames) : 1.0;
+		m_deps->host->Log(UNI2_LOG_INFO,
+			"GekkoNet: profile us mean(P50/P99): save=%.0f(%u/%u, %.2f/F), load=%.0f(%u/%u, %u), "
+			"adv=%.0f(%u/%u, %.2f/F), tick=%.0f(%u/%u), phaseWaste=%u/%u, phaseOffset=%lld ns",
+			m_profile.saveUs.MeanUs(), m_profile.saveUs.PercentileUs(0.50), m_profile.saveUs.PercentileUs(0.99),
+			static_cast<double>(m_profile.saveUs.Count()) / denom,
+			m_profile.loadUs.MeanUs(), m_profile.loadUs.PercentileUs(0.50), m_profile.loadUs.PercentileUs(0.99),
+			m_profile.loadUs.Count(),
+			m_profile.advanceUs.MeanUs(), m_profile.advanceUs.PercentileUs(0.50), m_profile.advanceUs.PercentileUs(0.99),
+			static_cast<double>(m_profile.advanceUs.Count()) / denom,
+			m_profile.tickUs.MeanUs(), m_profile.tickUs.PercentileUs(0.50), m_profile.tickUs.PercentileUs(0.99),
+			m_profile.phaseWasteUs.PercentileUs(0.50), m_profile.phaseWasteUs.PercentileUs(0.99),
+			static_cast<long long>(m_phaseAligner.CurrentOffsetNs()));
 	}
 
 	void HybridSession::FallbackToPeer2Peer(HybridSession* self, Core::FallbackReason reason)
 	{
 		const SessionDependencies* const deps = self->m_deps;
 		const Infra::GgpoCallbacks callbacks = self->m_callbacks;
+		const bool showToast = self->m_config.showToast;
 		char gameName[32] = {};
 		strncpy_s(gameName, self->m_gameName, _TRUNCATE);
 		const uint32_t localPort = self->m_localPort;
@@ -566,21 +797,22 @@ namespace GekkoAddon::Session
 		const uint32_t inputSize = self->m_inputSize;
 		const int playerCount = self->m_playerCount;
 		Infra::GgpoPlayer players[Core::kMaxGgpoPlayers] = {};
-
-		for (int i = 0; i < playerCount && i < Core::kMaxGgpoPlayers; ++i)
-			players[i] = self->m_players[i];
+		std::copy(self->m_players, self->m_players + playerCount, players);
 
 		const int delayHandle = self->m_delayHandle;
 		const int frameDelay = self->m_frameDelay;
 		const int disconnectTimeout = self->m_disconnectTimeout;
 		const int disconnectNotify = self->m_disconnectNotifyStart;
 		const int extraTimeout = self->m_extraTimeout;
+		const uint64_t localId = self->m_localSteamId;
 		const uint64_t remoteId = self->m_remoteSteamId;
 
-		deps->host->Log(UNI2_LOG_INFO, "GekkoNet: falling back to vanilla GGPO vs %llu (%s)",
+		if (reason != Core::FallbackReason::PeerDeclined)
+			deps->transport->SendNegotiation(Domain::NegotiationProtocol::MakeDecline(localId, remoteId));
+
+		deps->host->Log(UNI2_LOG_INFO, "GekkoNet: using GGPO vs %llu (%s)",
 			static_cast<unsigned long long>(remoteId), Core::FallbackReasonText(reason));
-		deps->host->ShowToast(deps->config->showToast, UNI2_TOAST_INFO,
-			"Fallback to GGPO (%s)", Core::FallbackReasonText(reason));
+		deps->host->ShowToast(showToast, UNI2_TOAST_INFO, "Using GGPO: %s", Core::FallbackReasonText(reason));
 
 		void* const rawBlock = self;
 		self->~HybridSession();
@@ -602,7 +834,7 @@ namespace GekkoAddon::Session
 		if (extraTimeout > 0)
 			vt->setExtraTimeout(rawBlock, nullptr, extraTimeout);
 
-		for (int i = 0; i < playerCount && i < Core::kMaxGgpoPlayers; ++i)
+		for (int i = 0; i < playerCount; ++i)
 		{
 			int handle = 0;
 			vt->addPlayer(rawBlock, nullptr, &players[i], &handle);
@@ -633,18 +865,8 @@ namespace GekkoAddon::Session
 		if (self->m_mode == Core::BackendMode::Negotiating && !self->TickNegotiation())
 			return Infra::kGgpoOk;
 
-		if (self->m_mode != Core::BackendMode::GekkoNet || self->m_gekko == nullptr)
-			return Infra::kGgpoOk;
-
-		self->PumpNegotiationTraffic();
-		try
-		{
-			gekko_network_poll(self->m_gekko);
-			self->ProcessSessionEvents(false);
-		}
-		catch (...)
-		{
-		}
+		if (self->IsGekkoActive())
+			self->PollGekko();
 
 		return Infra::kGgpoOk;
 	}
@@ -667,23 +889,39 @@ namespace GekkoAddon::Session
 	{
 		auto* const self = static_cast<HybridSession*>(raw);
 
-		if (self->m_mode != Core::BackendMode::GekkoNet || self->m_gekko == nullptr || self->m_synchronizing)
+		if (!self->IsGekkoActive() || self->m_synchronizing)
 			return Infra::kGgpoErrorNotSynchronized;
 
-		const int gekkoHandle = self->ResolveLocalGekkoHandle(handle);
 		if (values == nullptr || size != static_cast<int>(Core::kInputBytesPerPlayer) ||
-			gekkoHandle < 0 || gekkoHandle >= 2)
+			handle != self->m_localGgpoHandle)
 		{
 			return Infra::kGgpoErrorInvalidHandle;
 		}
 
+		const int64_t tickStartUs = self->m_deps->transport->NowUs();
+		gekko_set_tick_time_us(self->m_gekko, tickStartUs);
+
+		// Hold a full simulation tick when ahead instead of stretching kFrameWaitStart, which DisplaySync overwrites.
+		const float liveRttMs = gekko_live_rtt_ms(self->m_gekko);
+		if (self->m_pacer.StepWithLiveRtt(gekko_frames_ahead(self->m_gekko), self->m_stats.liveFrames, liveRttMs))
+		{
+			self->PollGekko();
+			++self->m_stats.pacedFrames;
+			return Infra::kGgpoErrorPredictionThreshold;
+		}
+
+		self->UpdateAdaptiveState();
+		self->UpdatePhaseAlignment();
+
 		self->m_eventCount = 0;
 		self->m_nextEventIndex = 0;
 		self->m_hasLiveInputs = false;
+		self->m_lastSavedBuffer = nullptr;
+		self->m_lastSavedLength = 0;
 
 		try
 		{
-			gekko_add_local_input(self->m_gekko, gekkoHandle, values);
+			gekko_add_local_input(self->m_gekko, self->m_localGekkoHandle, values);
 			self->m_events = gekko_update_session(self->m_gekko, &self->m_eventCount);
 			self->ProcessSessionEvents(true);
 		}
@@ -692,52 +930,12 @@ namespace GekkoAddon::Session
 			return Infra::kGgpoErrorPredictionThreshold;
 		}
 
-		bool ranRollbackAdvance = false;
-
-		while (self->m_nextEventIndex < self->m_eventCount)
-		{
-			GekkoGameEvent* const ev = self->m_events[self->m_nextEventIndex++];
-			if (ev == nullptr)
-				continue;
-
-			if (ev->type == GekkoSaveEvent)
-			{
-				self->ExecuteSave(ev->data.save);
-				continue;
-			}
-
-			if (ev->type == GekkoLoadEvent)
-			{
-				self->ExecuteLoad(ev->data.load);
-				continue;
-			}
-
-			if (ev->type != GekkoAdvanceEvent)
-				continue;
-
-			const uint32_t recordBytes = static_cast<uint32_t>(
-				(std::min)(static_cast<size_t>(ev->data.adv.input_len), Core::kTotalInputBytes));
-			self->m_history.Record(ev->data.adv.frame, ev->data.adv.inputs, recordBytes);
-
-			if (ev->data.adv.rolling_back)
-			{
-				self->RunResimAdvance(ev->data.adv);
-				ranRollbackAdvance = true;
-				continue;
-			}
-
-			if (ranRollbackAdvance && self->m_callbacks.logGameState != nullptr)
-				self->m_callbacks.logGameState();
-
-			CopyBoundedInputs(self->m_liveInputs, sizeof(self->m_liveInputs), ev->data.adv.inputs, ev->data.adv.input_len);
-			self->m_hasLiveInputs = true;
-			return Infra::kGgpoOk;
-		}
-
-		if (ranRollbackAdvance && self->m_callbacks.logGameState != nullptr)
-			self->m_callbacks.logGameState();
-
-		return Infra::kGgpoErrorPredictionThreshold;
+		self->TrackRollbacks();
+		const bool ok = self->RunGameEvents(true);
+		const int64_t tickElapsedUs = self->m_deps->transport->NowUs() - tickStartUs;
+		if (tickElapsedUs >= 0)
+			self->m_profile.tickUs.Add(static_cast<uint32_t>(tickElapsedUs));
+		return ok ? Infra::kGgpoOk : Infra::kGgpoErrorPredictionThreshold;
 	}
 
 	int __fastcall HybridSession::ThunkSyncInput(void* raw, void*, void* values, int size, int* disconnectFlags)
@@ -770,37 +968,11 @@ namespace GekkoAddon::Session
 	{
 		auto* const self = static_cast<HybridSession*>(raw);
 
-		if (self->m_inResimAdvance || self->m_mode != Core::BackendMode::GekkoNet || self->m_gekko == nullptr)
+		if (self->m_inResimAdvance || !self->IsGekkoActive())
 			return Infra::kGgpoOk;
 
-		while (self->m_nextEventIndex < self->m_eventCount)
-		{
-			GekkoGameEvent* const ev = self->m_events[self->m_nextEventIndex++];
-			if (ev == nullptr)
-				continue;
-
-			if (ev->type == GekkoSaveEvent)
-			{
-				self->ExecuteSave(ev->data.save);
-				continue;
-			}
-
-			if (ev->type == GekkoLoadEvent)
-			{
-				self->ExecuteLoad(ev->data.load);
-				continue;
-			}
-
-			if (ev->type != GekkoAdvanceEvent)
-				continue;
-
-			const uint32_t recordBytes = static_cast<uint32_t>(
-				(std::min)(static_cast<size_t>(ev->data.adv.input_len), Core::kTotalInputBytes));
-			self->m_history.Record(ev->data.adv.frame, ev->data.adv.inputs, recordBytes);
-			self->RunResimAdvance(ev->data.adv);
-		}
-
-		self->ApplySmoothPacing();
+		self->RunGameEvents(false);
+		++self->m_stats.liveFrames;
 		return Infra::kGgpoOk;
 	}
 
@@ -812,7 +984,7 @@ namespace GekkoAddon::Session
 	int __fastcall HybridSession::ThunkDisconnectPlayer(void* raw, void*, int handle)
 	{
 		auto* const self = static_cast<HybridSession*>(raw);
-		const int gekkoHandle = self->ResolveDisconnectGekkoHandle(handle);
+		const int gekkoHandle = self->GekkoHandleFor(handle);
 
 		if (self->m_gekko != nullptr && gekkoHandle >= 0)
 			gekko_disconnect_actor(self->m_gekko, gekkoHandle);
@@ -820,7 +992,7 @@ namespace GekkoAddon::Session
 		return Infra::kGgpoOk;
 	}
 
-	int __fastcall HybridSession::ThunkGetNetworkStats(void* raw, void*, int handle, Infra::GgpoNetworkStats* stats)
+	int __fastcall HybridSession::ThunkGetNetworkStats(void* raw, void*, int, Infra::GgpoNetworkStats* stats)
 	{
 		auto* const self = static_cast<HybridSession*>(raw);
 
@@ -829,14 +1001,10 @@ namespace GekkoAddon::Session
 
 		memset(stats, 0, sizeof(*stats));
 
-		if (self->m_gekko == nullptr || self->m_mode != Core::BackendMode::GekkoNet)
+		if (!self->IsGekkoActive())
 			return Infra::kGgpoOk;
 
-		const int gekkoHandle = self->ResolveRemoteGekkoHandle(handle);
-		if (gekkoHandle < 0)
-			return Infra::kGgpoOk;
-
-		ReadNetworkStats(self->m_gekko, gekkoHandle, stats->network.ping, stats->network.kbpsSent);
+		ReadNetworkStats(self->m_gekko, self->m_remoteGekkoHandle, stats->network.ping, stats->network.kbpsSent);
 		ReadFrameAdvantage(self->m_gekko, stats->timesync.localFramesBehind, stats->timesync.remoteFramesBehind);
 		return Infra::kGgpoOk;
 	}
@@ -851,18 +1019,6 @@ namespace GekkoAddon::Session
 		auto* const self = static_cast<HybridSession*>(raw);
 		self->m_delayHandle = handle;
 		self->m_frameDelay = delay;
-
-		if (self->m_gekko == nullptr || self->m_mode != Core::BackendMode::GekkoNet)
-			return Infra::kGgpoOk;
-
-		const int gekkoHandle = self->ResolveLocalGekkoHandle(handle);
-		if (gekkoHandle < 0 || gekkoHandle >= 2)
-			return Infra::kGgpoOk;
-
-		const int effective = self->m_deps->config->inputDelayOverride >= 0
-			? self->m_deps->config->inputDelayOverride
-			: delay;
-		gekko_set_local_delay(self->m_gekko, gekkoHandle, static_cast<unsigned char>(ClampInputDelay(effective)));
 		return Infra::kGgpoOk;
 	}
 
@@ -879,22 +1035,19 @@ namespace GekkoAddon::Session
 
 	int __fastcall HybridSession::ThunkSetDisconnectNotifyStart(void* raw, void*, int timeout)
 	{
-		auto* const self = static_cast<HybridSession*>(raw);
-		self->m_disconnectNotifyStart = timeout;
+		static_cast<HybridSession*>(raw)->m_disconnectNotifyStart = timeout;
 		return Infra::kGgpoOk;
 	}
 
 	int __fastcall HybridSession::ThunkSetExtraTimeout(void* raw, void*, int timeout)
 	{
-		auto* const self = static_cast<HybridSession*>(raw);
-		self->m_extraTimeout = timeout;
+		static_cast<HybridSession*>(raw)->m_extraTimeout = timeout;
 		return Infra::kGgpoOk;
 	}
 
 	bool __fastcall HybridSession::ThunkIsSynchronizing(void* raw, void*)
 	{
-		auto* const self = static_cast<HybridSession*>(raw);
-		return self->m_synchronizing;
+		return static_cast<HybridSession*>(raw)->m_synchronizing;
 	}
 
 	void __fastcall HybridSession::ThunkOnLoopPoll(void*, void*, void*)

@@ -14,7 +14,18 @@ namespace GekkoAddon::Infra
 		int32_t localIndex = -1;
 		uint64_t remoteSteamId = 0;
 		int32_t spectatorCount = 0;
-		uintptr_t descriptorAddress = 0;
+		uint64_t spectatorSteamIds[Core::kMaxRoomSpectators] = {};
+		int32_t validSpectatorIds = 0;
+
+		bool IsOnlinePlayer() const
+		{
+			return ggpoPath == 1 && offlineFlag == 0 && (localIndex == 0 || localIndex == 1) && remoteSteamId != 0;
+		}
+
+		bool IsOnlineSpectator() const
+		{
+			return ggpoPath == 1 && offlineFlag == 0 && localIndex >= 2 && remoteSteamId != 0;
+		}
 	};
 
 	struct FrameWaitClock
@@ -27,18 +38,13 @@ namespace GekkoAddon::Infra
 	{
 	public:
 		static uint64_t ReadLobbyId(const Core::AddonHost& host);
-		static bool ReadOnlineFlag(const Core::AddonHost& host);
-		static bool ReadLobbySlotSteamId(const Core::AddonHost& host, int entryIndex, uint64_t& outSteamId);
-
 		static bool ReadSessionDescription(const Core::AddonHost& host, void* holder, SessionDescription& outDesc);
-		static bool ReadSpectatorSteamId(
-			const Core::AddonHost& host,
-			uintptr_t descriptorAddress,
-			int index,
-			uint64_t& outSteamId);
+		static void* ReadGgpoSession(const Core::AddonHost& host);
+		static int ReadNetplayFrame(const Core::AddonHost& host);
+		static void CountSavedFrame(const Core::AddonHost& host);
+		static void OpenSoundRewind(const Core::AddonHost& host, int simFrame);
 
 		static bool ReadFrameWaitClock(const Core::AddonHost& host, FrameWaitClock& outClock);
 		static void WriteFrameWaitStart(const Core::AddonHost& host, int64_t updatedTicks);
-		static void TriggerTimeSyncStall(const Core::AddonHost& host);
 	};
 }

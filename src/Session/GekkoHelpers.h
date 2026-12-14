@@ -15,9 +15,5 @@ namespace GekkoAddon::Session
 	void ReadNetworkStats(GekkoSession* session, int actorHandle, int32_t& outPingMs, int32_t& outKbpsSent);
 	void ReadFrameAdvantage(GekkoSession* session, int32_t& outLocalBehind, int32_t& outRemoteBehind);
 
-	uint32_t HashStateBytes(const uint8_t* data, uint32_t length);
-	uint32_t NextSessionNonce();
-
 	void CopyBoundedInputs(void* dst, size_t dstSize, const void* src, size_t srcLen);
-	int ClampInputDelay(int delay);
 }

@@ -50,6 +50,7 @@ namespace GekkoAddon::Infra
 		struct
 		{
 			int32_t sendQueueLen;
+			int32_t recvQueueLen;
 			int32_t ping;
 			int32_t kbpsSent;
 		} network;
@@ -59,6 +60,7 @@ namespace GekkoAddon::Infra
 			int32_t remoteFramesBehind;
 		} timesync;
 	};
+	static_assert(sizeof(GgpoNetworkStats) == 24, "GGPONetworkStats is six ints in uni2.exe");
 
 	struct GgpoCallbacks
 	{
@@ -99,8 +101,6 @@ namespace GekkoAddon::Infra
 		uint32_t localPort, uint32_t numPlayers, uint32_t inputSize);
 	using OperatorDeleteSizedFn = void (__cdecl*)(void* ptr, size_t size);
 	using SerializeBattleStateFn = int (__stdcall*)(int full, void* buffer, void** outPtr);
-	// Verified in uni2.exe (0x33db40): __thiscall with 2 stack args (epilogue: ret 8).
-	using LobbySlotDrawFn = void (__thiscall*)(void*, const void*, uint32_t);
 
 	inline const GgpoSessionVTable* ReadSessionVTable(void* session)
 	{

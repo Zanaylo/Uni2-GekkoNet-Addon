@@ -9,6 +9,7 @@ struct GekkoSession {
     virtual void SetLocalDelay(i32 player, u8 delay) {}
     virtual void SetRunahead(u8 runahead) {}
     virtual void SetInputPredictionWindow(u8 window) {}
+    virtual void SetSaveStride(u8 stride) {}
     virtual void SetNetAdapter(GekkoNetAdapter* adapter) {}
     virtual i32 AddActor(GekkoPlayerType type, GekkoNetAddress* addr) { return -1; }
     virtual bool DisconnectActor(i32 actor) { return false; }
@@ -17,6 +18,11 @@ struct GekkoSession {
     virtual GekkoGameEvent** UpdateSession(i32* count) = 0;
     virtual GekkoSessionEvent** Events(i32* count) = 0;
     virtual f32 FramesAhead() { return 0.f; }
+    virtual void SetTickTimeUs(i64 tick_time_us) {}
+    virtual i32 LastPhaseWasteUs() { return 0; }
+    virtual i32 RemotePhaseWasteUs() { return 0; }
+    virtual f32 LiveRttMs() { return 0.f; }
+    virtual f32 LastRttSampleMs(u32* out_seq) { if (out_seq) *out_seq = 0; return 0.f; }
     virtual i32 ConfirmedFrame() { return -1; }
     virtual i32 SpectatorBufferedFrames() { return 0; }
     virtual void NetworkStats(i32 player, GekkoNetworkStats* stats) {}

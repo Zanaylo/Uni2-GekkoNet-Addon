@@ -1,0 +1,461 @@
+#include "Domain/SpectatorStream.h"
+
+#include <algorithm>
+#include <climits>
+#include <cstring>
+
+namespace
+{
+	void DeltaEncode(const uint8_t* src, size_t bytes, size_t stride, std::vector<uint8_t>& out)
+	{
+		out.resize(bytes);
+		for (size_t i = 0; i < bytes; ++i)
+			out[i] = i < stride ? src[i] : static_cast<uint8_t>(src[i] ^ src[i - stride]);
+	}
+
+	void DeltaDecode(const uint8_t* src, size_t bytes, size_t stride, std::vector<uint8_t>& out)
+	{
+		out.resize(bytes);
+		for (size_t i = 0; i < bytes; ++i)
+			out[i] = i < stride ? src[i] : static_cast<uint8_t>(src[i] ^ out[i - stride]);
+	}
+
+	void RleEncode(const uint8_t* src, size_t bytes, std::vector<uint8_t>& out)
+	{
+		out.clear();
+		out.reserve(bytes);
+		size_t i = 0;
+		while (i < bytes)
+		{
+			uint8_t run = 1;
+			while (run < 255 && i + 1 < bytes && src[i] == src[i + 1])
+			{
+				++i;
+				++run;
+			}
+			out.push_back(run);
+			out.push_back(src[i]);
+			++i;
+		}
+	}
+
+	bool RleDecode(const uint8_t* src, size_t bytes, size_t expectedBytes, std::vector<uint8_t>& out)
+	{
+		if ((bytes % 2) != 0)
+			return false;
+
+		out.clear();
+		out.reserve(expectedBytes);
+		for (size_t i = 0; i + 1 < bytes; i += 2)
+		{
+			const uint8_t run = src[i];
+			const uint8_t val = src[i + 1];
+			if (run == 0 || out.size() + run > expectedBytes)
+				return false;
+			out.insert(out.end(), run, val);
+		}
+		return out.size() == expectedBytes;
+	}
+}
+
+namespace GekkoAddon::Domain
+{
+	SpectatorHeader SpectatorCodec::MakeControl(SpectatorPacketKind kind, uint64_t senderSteamId, int frame)
+	{
+		SpectatorHeader h = {};
+		h.magic = kMagic;
+		h.version = kVersion;
+		h.kind = static_cast<uint8_t>(kind);
+		h.senderSteamId = senderSteamId;
+		h.startFrame = frame;
+		return h;
+	}
+
+	bool SpectatorCodec::ParseHeader(const void* data, size_t size, SpectatorHeader& outHeader)
+	{
+		if (data == nullptr || size < sizeof(SpectatorHeader))
+			return false;
+
+		memcpy(&outHeader, data, sizeof(SpectatorHeader));
+		return outHeader.magic == kMagic && outHeader.version == kVersion;
+	}
+
+	bool SpectatorCodec::EncodeBatch(uint64_t senderSteamId, int startFrame, const Core::InputHistory& history,
+		int maxConfirmedFrame, int maxFrames, std::vector<uint8_t>& outPacket, int& outEncodedFrames)
+	{
+		outPacket.clear();
+		outEncodedFrames = 0;
+		if (startFrame < 0 || startFrame > maxConfirmedFrame || maxFrames <= 0)
+			return false;
+
+		const int cap = (std::min)({ maxFrames, kMaxBatchFrames, maxConfirmedFrame - startFrame + 1 });
+		std::vector<uint8_t> raw;
+		raw.reserve(static_cast<size_t>(cap) * Core::kTotalInputBytes);
+
+		int count = 0;
+		uint8_t frameBytes[Core::kTotalInputBytes] = {};
+		for (int i = 0; i < cap; ++i)
+		{
+			if (!history.Read(startFrame + i, maxConfirmedFrame, frameBytes))
+				break;
+
+			raw.insert(raw.end(), frameBytes, frameBytes + Core::kTotalInputBytes);
+			++count;
+		}
+
+		if (count == 0)
+			return false;
+
+		std::vector<uint8_t> delta;
+		std::vector<uint8_t> compressed;
+		DeltaEncode(raw.data(), raw.size(), Core::kTotalInputBytes, delta);
+		RleEncode(delta.data(), delta.size(), compressed);
+
+		// Shrink frame count if compressed payload exceeds the datagram cap.
+		while (count > 1 && sizeof(SpectatorHeader) + (std::min)(compressed.size(), raw.size()) > kMaxEncodedPacketBytes)
+		{
+			count /= 2;
+			raw.resize(static_cast<size_t>(count) * Core::kTotalInputBytes);
+			DeltaEncode(raw.data(), raw.size(), Core::kTotalInputBytes, delta);
+			RleEncode(delta.data(), delta.size(), compressed);
+		}
+
+		const bool useCompressed = compressed.size() < raw.size();
+		const std::vector<uint8_t>& payload = useCompressed ? compressed : raw;
+		if (sizeof(SpectatorHeader) + payload.size() > kMaxEncodedPacketBytes)
+			return false;
+
+		SpectatorHeader header = MakeControl(SpectatorPacketKind::InputBatch, senderSteamId, startFrame);
+		header.flags = useCompressed ? kSpectatorFlagCompressed : 0;
+		header.frameCount = static_cast<uint16_t>(count);
+		header.payloadBytes = static_cast<uint16_t>(payload.size());
+
+		outPacket.resize(sizeof(SpectatorHeader) + payload.size());
+		memcpy(outPacket.data(), &header, sizeof(SpectatorHeader));
+		memcpy(outPacket.data() + sizeof(SpectatorHeader), payload.data(), payload.size());
+		outEncodedFrames = count;
+		return true;
+	}
+
+	bool SpectatorCodec::DecodeBatch(const void* data, size_t size, SpectatorHeader& outHeader,
+		std::vector<uint8_t>& outRawInputs)
+	{
+		outRawInputs.clear();
+		if (!ParseHeader(data, size, outHeader))
+			return false;
+
+		if (outHeader.kind != static_cast<uint8_t>(SpectatorPacketKind::InputBatch))
+			return false;
+
+		if (outHeader.frameCount == 0 || outHeader.frameCount > kMaxBatchFrames || outHeader.startFrame < 0 ||
+			outHeader.startFrame > INT_MAX - static_cast<int>(outHeader.frameCount))
+		{
+			return false;
+		}
+
+		if (size < sizeof(SpectatorHeader) + outHeader.payloadBytes)
+			return false;
+
+		const auto* payload = static_cast<const uint8_t*>(data) + sizeof(SpectatorHeader);
+		const size_t expectedRaw = static_cast<size_t>(outHeader.frameCount) * Core::kTotalInputBytes;
+
+		if ((outHeader.flags & kSpectatorFlagCompressed) == 0)
+		{
+			if (outHeader.payloadBytes != expectedRaw)
+				return false;
+
+			outRawInputs.assign(payload, payload + expectedRaw);
+			return true;
+		}
+
+		std::vector<uint8_t> delta;
+		if (!RleDecode(payload, outHeader.payloadBytes, expectedRaw, delta))
+			return false;
+
+		DeltaDecode(delta.data(), delta.size(), Core::kTotalInputBytes, outRawInputs);
+		return outRawInputs.size() == expectedRaw;
+	}
+
+	void SpectatorHostStream::Reset(uint64_t localSteamId)
+	{
+		m_localSteamId = localSteamId;
+		m_viewers.clear();
+		m_bytesSent = 0;
+	}
+
+	SpectatorHostStream::Viewer* SpectatorHostStream::Find(uint64_t steamId)
+	{
+		for (Viewer& v : m_viewers)
+		{
+			if (v.steamId == steamId)
+				return &v;
+		}
+		return nullptr;
+	}
+
+	void SpectatorHostStream::AddViewer(uint64_t steamId, uint32_t nowMs)
+	{
+		if (steamId == 0 || Find(steamId) != nullptr)
+			return;
+
+		if (static_cast<int>(m_viewers.size()) >= kMaxViewers)
+			return;
+
+		Viewer v;
+		v.steamId = steamId;
+		v.lastProgressMs = nowMs;
+		v.lastRewindMs = nowMs;
+		m_viewers.push_back(v);
+	}
+
+	void SpectatorHostStream::RemoveViewer(uint64_t steamId)
+	{
+		m_viewers.erase(std::remove_if(m_viewers.begin(), m_viewers.end(),
+			[steamId](const Viewer& v) { return v.steamId == steamId; }), m_viewers.end());
+	}
+
+	bool SpectatorHostStream::OnPacket(const void* data, size_t size, uint64_t fromSteamId, uint32_t nowMs,
+		int confirmedFrame, std::vector<OutPacket>& outReplies)
+	{
+		SpectatorHeader h = {};
+		if (!SpectatorCodec::ParseHeader(data, size, h) || fromSteamId == 0 || h.senderSteamId != fromSteamId)
+			return false;
+
+		const auto kind = static_cast<SpectatorPacketKind>(h.kind);
+		if (kind == SpectatorPacketKind::JoinRequest)
+		{
+			AddViewer(fromSteamId, nowMs);
+			Viewer* const viewer = Find(fromSteamId);
+			if (viewer == nullptr)
+				return true;
+
+			if (viewer->acceptSent && nowMs - viewer->lastAcceptMs < kJoinAcceptCooldownMs)
+				return true;
+
+			viewer->acceptSent = true;
+			viewer->lastAcceptMs = nowMs;
+
+			const SpectatorHeader accept = SpectatorCodec::MakeControl(
+				SpectatorPacketKind::JoinAccept, m_localSteamId, confirmedFrame);
+			OutPacket reply;
+			reply.targetSteamId = fromSteamId;
+			reply.bytes.resize(sizeof(accept));
+			memcpy(reply.bytes.data(), &accept, sizeof(accept));
+			outReplies.push_back(std::move(reply));
+			return true;
+		}
+
+		if (kind == SpectatorPacketKind::Leave)
+		{
+			RemoveViewer(fromSteamId);
+			return true;
+		}
+
+		if (kind == SpectatorPacketKind::Ack)
+		{
+			Viewer* const v = Find(fromSteamId);
+			if (v == nullptr)
+				return true;
+
+			if (h.startFrame < -1)
+				return true;
+
+			const int clampedAck = confirmedFrame >= 0
+				? (std::min)(h.startFrame, confirmedFrame)
+				: (std::min)(h.startFrame, -1);
+			if (clampedAck > v->ackedFrame || (confirmedFrame >= 0 && clampedAck >= confirmedFrame))
+				v->lastProgressMs = nowMs;
+
+			v->ackedFrame = (std::max)(v->ackedFrame, clampedAck);
+			return true;
+		}
+
+		return false;
+	}
+
+	void SpectatorHostStream::Pump(const Core::InputHistory& history, int confirmedFrame, uint32_t nowMs,
+		std::vector<OutPacket>& outPackets)
+	{
+		if (confirmedFrame < 0 || m_viewers.empty())
+			return;
+
+		m_viewers.erase(std::remove_if(m_viewers.begin(), m_viewers.end(),
+			[nowMs](const Viewer& v) { return nowMs - v.lastProgressMs >= kDropTimeoutMs; }), m_viewers.end());
+
+		for (Viewer& v : m_viewers)
+		{
+			if (nowMs - v.lastProgressMs >= kRewindTimeoutMs && nowMs - v.lastRewindMs >= kRewindTimeoutMs &&
+				v.sentThrough > v.ackedFrame)
+			{
+				v.sentThrough = v.ackedFrame;
+				v.lastRewindMs = nowMs;
+			}
+
+			const bool catchingUp = (confirmedFrame - v.ackedFrame) > SpectatorCodec::kMaxBatchFrames;
+			const uint32_t interval = catchingUp ? kCatchUpIntervalMs : kLiveIntervalMs;
+			if (v.lastSendMs != 0 && nowMs - v.lastSendMs < interval)
+				continue;
+
+			const int windowEnd = (std::min)(confirmedFrame, v.ackedFrame + kMaxWindowFrames);
+			const int startFrame = v.sentThrough + 1;
+			if (startFrame > windowEnd)
+				continue;
+
+			const int batches = catchingUp ? 2 : 1;
+			int cursor = startFrame;
+			for (int b = 0; b < batches && cursor <= windowEnd; ++b)
+			{
+				OutPacket pkt;
+				pkt.targetSteamId = v.steamId;
+				int encoded = 0;
+				if (!SpectatorCodec::EncodeBatch(m_localSteamId, cursor, history, confirmedFrame,
+					windowEnd - cursor + 1, pkt.bytes, encoded))
+				{
+					break;
+				}
+
+				m_bytesSent += pkt.bytes.size();
+				v.sentThrough = cursor + encoded - 1;
+				cursor += encoded;
+				v.lastSendMs = nowMs;
+				outPackets.push_back(std::move(pkt));
+			}
+		}
+	}
+
+	void SpectatorViewerBuffer::Reset(uint64_t localSteamId)
+	{
+		m_localSteamId = localSteamId;
+		m_history.Allocate();
+		m_contiguous = -1;
+		m_playFrame = 0;
+		m_hostConfirmed = -1;
+		m_accepted = false;
+		m_hostLeft = false;
+		m_playing = false;
+		m_catchingUp = false;
+		m_lastAckMs = 0;
+		m_lastAckedContiguous = -2;
+	}
+
+	bool SpectatorViewerBuffer::OnPacket(const void* data, size_t size, uint64_t fromSteamId)
+	{
+		SpectatorHeader h = {};
+		if (!SpectatorCodec::ParseHeader(data, size, h) || fromSteamId == 0 || h.senderSteamId != fromSteamId)
+			return false;
+
+		const auto kind = static_cast<SpectatorPacketKind>(h.kind);
+		if (kind == SpectatorPacketKind::JoinAccept)
+		{
+			m_accepted = true;
+			m_hostConfirmed = (std::max)(m_hostConfirmed, h.startFrame);
+			return true;
+		}
+
+		if (kind == SpectatorPacketKind::Leave)
+		{
+			m_hostLeft = true;
+			return true;
+		}
+
+		if (kind == SpectatorPacketKind::InputBatch)
+		{
+			std::vector<uint8_t> raw;
+			if (!SpectatorCodec::DecodeBatch(data, size, h, raw))
+				return false;
+
+			constexpr int kMaxUnplayedLead = Core::InputHistory::kSlotCount - 256;
+			if (h.startFrame > m_playFrame + kMaxUnplayedLead)
+				return false;
+
+			m_accepted = true;
+			const int endFrame = h.startFrame + static_cast<int>(h.frameCount);
+			if (endFrame <= m_playFrame)
+				return true;
+
+			for (uint16_t i = 0; i < h.frameCount; ++i)
+			{
+				const int frame = h.startFrame + static_cast<int>(i);
+				if (frame < m_playFrame)
+					continue;
+				m_history.Record(frame, raw.data() + static_cast<size_t>(i) * Core::kTotalInputBytes,
+					Core::kTotalInputBytes);
+			}
+			AdvanceContiguous();
+			return true;
+		}
+
+		return false;
+	}
+
+	void SpectatorViewerBuffer::AdvanceContiguous()
+	{
+		uint8_t dummy[Core::kTotalInputBytes] = {};
+		const int maxRecorded = m_history.MaxRecordedFrame();
+		while (m_contiguous + 1 <= maxRecorded && m_history.Read(m_contiguous + 1, maxRecorded, dummy))
+			++m_contiguous;
+
+		if (!m_catchingUp && BufferedFrames() >= kCatchUpStartBuffer)
+			m_catchingUp = true;
+	}
+
+	int SpectatorViewerBuffer::BufferedFrames() const
+	{
+		return m_contiguous >= m_playFrame ? (m_contiguous - m_playFrame + 1) : 0;
+	}
+
+	bool SpectatorViewerBuffer::ReadyToPlay() const
+	{
+		if (m_playing)
+			return BufferedFrames() > 0;
+
+		if (m_hostLeft)
+			return BufferedFrames() > 0;
+
+		return BufferedFrames() >= kLiveBufferTarget;
+	}
+
+	bool SpectatorViewerBuffer::ShouldCatchUp() const
+	{
+		return m_catchingUp;
+	}
+
+	bool SpectatorViewerBuffer::ShouldSkipPresent() const
+	{
+		return m_catchingUp && BufferedFrames() >= kPresentSkipLead;
+	}
+
+	bool SpectatorViewerBuffer::PopNextFrame(uint8_t* out32, int& outFrame)
+	{
+		if (out32 == nullptr || !ReadyToPlay())
+			return false;
+
+		m_playing = true;
+		if (!m_history.Read(m_playFrame, m_contiguous, out32))
+			return false;
+
+		outFrame = m_playFrame++;
+		const int remaining = BufferedFrames();
+		if (!m_catchingUp && remaining >= kCatchUpStartBuffer)
+			m_catchingUp = true;
+		else if (m_catchingUp && remaining <= kCatchUpStopBuffer)
+			m_catchingUp = false;
+
+		return true;
+	}
+
+	bool SpectatorViewerBuffer::BuildAckIfDue(uint32_t nowMs, SpectatorHeader& outAck)
+	{
+		const bool changed = m_contiguous != m_lastAckedContiguous;
+		if (!changed && m_lastAckMs != 0 && nowMs - m_lastAckMs < kAckIntervalMs)
+			return false;
+
+		if (m_lastAckMs != 0 && nowMs - m_lastAckMs < 40)
+			return false;
+
+		m_lastAckMs = nowMs;
+		m_lastAckedContiguous = m_contiguous;
+		outAck = SpectatorCodec::MakeControl(SpectatorPacketKind::Ack, m_localSteamId, m_contiguous);
+		return true;
+	}
+}

@@ -20,37 +20,6 @@ namespace GekkoAddon::Infra
 		return Core::IsLobbySteamId(id) ? id : 0;
 	}
 
-	bool GameMemory::ReadOnlineFlag(const Core::AddonHost& host)
-	{
-		uint8_t flag = 0;
-		const uintptr_t addr = host.RvaToAddress(GameOffsets::kOnlineMatchFlag);
-		return host.ReadValue(addr, flag) && flag != 0;
-	}
-
-	bool GameMemory::ReadLobbySlotSteamId(const Core::AddonHost& host, int entryIndex, uint64_t& outSteamId)
-	{
-		outSteamId = 0;
-		if (entryIndex < 0 || entryIndex >= GameOffsets::kLobbySlotCount)
-			return false;
-
-		const uintptr_t table = host.RvaToAddress(GameOffsets::kLobbySlotTable);
-		if (table == 0)
-			return false;
-
-		const uintptr_t base = table + static_cast<uintptr_t>(entryIndex) * GameOffsets::kLobbySlotStride;
-		uint32_t state = 0;
-		uint64_t steamId = 0;
-
-		if (!host.ReadValue(base + GameOffsets::kLobbySlotStateOffset, state) || state != 1)
-			return false;
-
-		if (!host.ReadValue(base + GameOffsets::kLobbySlotSteamIdOffset, steamId) || steamId == 0)
-			return false;
-
-		outSteamId = steamId;
-		return true;
-	}
-
 	bool GameMemory::ReadSessionDescription(const Core::AddonHost& host, void* holder, SessionDescription& outDesc)
 	{
 		outDesc = {};
@@ -75,33 +44,59 @@ namespace GekkoAddon::Infra
 			return false;
 
 		outDesc.remoteSteamId = Core::CombineSteamId(remoteLow, remoteHigh);
-		outDesc.descriptorAddress = descAddr;
+
+		const int clampedCount = outDesc.spectatorCount < 0
+			? 0
+			: (outDesc.spectatorCount > Core::kMaxRoomSpectators ? Core::kMaxRoomSpectators : outDesc.spectatorCount);
+		outDesc.validSpectatorIds = 0;
+		for (int i = 0; i < clampedCount; ++i)
+		{
+			const uintptr_t entryAddr = descAddr + GameOffsets::kDescSpectatorArray +
+				static_cast<uintptr_t>(i) * GameOffsets::kDescSpectatorStride;
+			uint32_t specLow = 0;
+			uint32_t specHigh = 0;
+			if (!host.ReadValue(entryAddr + GameOffsets::kDescSpectatorSteamLow, specLow) ||
+				!host.ReadValue(entryAddr + GameOffsets::kDescSpectatorSteamHigh, specHigh))
+			{
+				continue;
+			}
+
+			const uint64_t specId = Core::CombineSteamId(specLow, specHigh);
+			if (Core::IsIndividualSteamId(specId))
+				outDesc.spectatorSteamIds[outDesc.validSpectatorIds++] = specId;
+		}
+
 		return true;
 	}
 
-	bool GameMemory::ReadSpectatorSteamId(
-		const Core::AddonHost& host,
-		uintptr_t descriptorAddress,
-		int index,
-		uint64_t& outSteamId)
+	void* GameMemory::ReadGgpoSession(const Core::AddonHost& host)
 	{
-		outSteamId = 0;
-		if (descriptorAddress == 0 || index < 0 || index >= Core::kMaxSpectators)
-			return false;
+		const uintptr_t addr = host.RvaToAddress(GameOffsets::kGgpoSession);
+		if (addr == 0)
+			return nullptr;
 
-		const uintptr_t entry = descriptorAddress + GameOffsets::kDescSpectatorEntries +
-			static_cast<uintptr_t>(index) * GameOffsets::kDescSpectatorStride;
+		uintptr_t sessionPtr = 0;
+		if (!host.ReadValue(addr, sessionPtr) || sessionPtr == 0)
+			return nullptr;
 
-		uint32_t low = 0;
-		uint32_t high = 0;
-		if (!host.ReadValue(entry + GameOffsets::kDescSpectatorSteamLow, low) ||
-			!host.ReadValue(entry + GameOffsets::kDescSpectatorSteamHigh, high))
-		{
-			return false;
-		}
+		return reinterpret_cast<void*>(sessionPtr);
+	}
 
-		outSteamId = Core::CombineSteamId(low, high);
-		return outSteamId != 0;
+	int GameMemory::ReadNetplayFrame(const Core::AddonHost& host)
+	{
+		return static_cast<int>(host.ReadDwordRva(GameOffsets::kNetplayFrame));
+	}
+
+	void GameMemory::CountSavedFrame(const Core::AddonHost& host)
+	{
+		host.WriteDwordRva(GameOffsets::kGgpoSavedFrames, host.ReadDwordRva(GameOffsets::kGgpoSavedFrames) + 1);
+	}
+
+	void GameMemory::OpenSoundRewind(const Core::AddonHost& host, int simFrame)
+	{
+		// The tail of load_game_state (0x1c10c0 in 1.43) without the restore; sounds then match by this frame.
+		host.WriteDwordRva(GameOffsets::kNetplaySimFrame, static_cast<uint32_t>(simFrame));
+		host.WriteDwordRva(GameOffsets::kSoundRollbackActive, 1);
 	}
 
 	bool GameMemory::ReadFrameWaitClock(const Core::AddonHost& host, FrameWaitClock& outClock)
@@ -121,11 +116,5 @@ namespace GekkoAddon::Infra
 	void GameMemory::WriteFrameWaitStart(const Core::AddonHost& host, int64_t updatedTicks)
 	{
 		host.WriteValue(host.RvaToAddress(GameOffsets::kFrameWaitStart), updatedTicks);
-	}
-
-	void GameMemory::TriggerTimeSyncStall(const Core::AddonHost& host)
-	{
-		host.WriteDwordRva(GameOffsets::kTimeSyncPendingStalls, 1);
-		host.WriteDwordRva(GameOffsets::kTimeSyncLevel, 0);
 	}
 }

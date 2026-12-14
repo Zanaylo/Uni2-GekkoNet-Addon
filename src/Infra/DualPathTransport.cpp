@@ -1,0 +1,250 @@
+#include "Infra/DualPathTransport.h"
+
+#include <cstring>
+
+namespace GekkoAddon::Infra
+{
+	DualPathTransport& DualPathTransport::Instance()
+	{
+		static DualPathTransport instance;
+		return instance;
+	}
+
+	bool DualPathTransport::Initialize()
+	{
+		if (m_ready)
+			return true;
+
+		if (!SteamTransport::Instance().Initialize())
+			return false;
+
+		m_sdr.Initialize();
+		m_adapter.send_data = &DualPathTransport::AdapterSend;
+		m_adapter.receive_data = &DualPathTransport::AdapterReceive;
+		m_adapter.free_data = &DualPathTransport::AdapterFree;
+		m_ready = true;
+		return true;
+	}
+
+	void DualPathTransport::PublishLobbyPresence(uint64_t lobbyId, bool enabled)
+	{
+		SteamTransport::Instance().PublishLobbyPresence(lobbyId, enabled);
+	}
+
+	Domain::LobbyPeerKnowledge DualPathTransport::QueryLobbyPeer(uint64_t lobbyId, uint64_t peerSteamId)
+	{
+		return SteamTransport::Instance().QueryLobbyPeer(lobbyId, peerSteamId);
+	}
+
+	bool DualPathTransport::IsLobbyMember(uint64_t lobbyId, uint64_t steamId)
+	{
+		return SteamTransport::Instance().IsLobbyMember(lobbyId, steamId);
+	}
+
+	void DualPathTransport::SetPeer(uint64_t steamId)
+	{
+		m_peer = steamId;
+		m_dedup.Reset();
+		SteamTransport::Instance().SetPeer(steamId);
+	}
+
+	bool DualPathTransport::SendNegotiation(const Domain::WirePacket& packet)
+	{
+		return SteamTransport::Instance().SendNegotiation(packet);
+	}
+
+	bool DualPathTransport::ReceiveNegotiation(Domain::WirePacket& outPacket, uint64_t& outSender)
+	{
+		return SteamTransport::Instance().ReceiveNegotiation(outPacket, outSender);
+	}
+
+	void DualPathTransport::DrainSessionChannels()
+	{
+		SteamTransport::Instance().DrainSessionChannels();
+		if (m_sdr.IsReady())
+		{
+			m_sdr.Drain(SteamMessagesTransport::kGekkoChannel);
+			m_sdr.Drain(SteamMessagesTransport::kSpectatorChannel);
+		}
+	}
+
+	bool DualPathTransport::SendSpectator(uint64_t targetSteamId, const void* data, int length)
+	{
+		if (m_sdr.IsReady() && m_sdr.Send(targetSteamId, data, static_cast<uint32_t>(length),
+			SteamMessagesTransport::kSpectatorChannel))
+		{
+			return true;
+		}
+		return SteamTransport::Instance().SendSpectator(targetSteamId, data, length);
+	}
+
+	bool DualPathTransport::ReceiveSpectator(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender)
+	{
+		if (buffer == nullptr || capacity == 0)
+			return false;
+
+		if (m_sdr.IsReady())
+		{
+			SteamMessagesTransport::ReceivedMessage msg = {};
+			if (m_sdr.Receive(SteamMessagesTransport::kSpectatorChannel, &msg, 1) > 0 && msg.size <= capacity)
+			{
+				memcpy(buffer, msg.payload, msg.size);
+				outSize = msg.size;
+				outSender = msg.senderSteamId;
+				return true;
+			}
+		}
+
+		return SteamTransport::Instance().ReceiveSpectator(buffer, capacity, outSize, outSender);
+	}
+
+	int DualPathTransport::QueryMeasuredPingMs() const
+	{
+		return m_sdr.IsReady() ? m_sdr.QueryPingMs(m_peer) : -1;
+	}
+
+	int64_t DualPathTransport::NowUs() const
+	{
+		if (m_sdr.IsReady())
+		{
+			const int64_t ts = m_sdr.LocalTimestampUs();
+			if (ts > 0)
+				return ts;
+		}
+
+		return SteamTransport::Instance().NowUs();
+	}
+
+	void DualPathTransport::QueryPathStats(uint32_t& outPrimaryWins, uint32_t& outSecondaryWins,
+		uint32_t& outDuplicates) const
+	{
+		outPrimaryWins = m_dedup.PrimaryWins();
+		outSecondaryWins = m_dedup.SecondaryWins();
+		outDuplicates = m_dedup.DuplicatesDropped();
+	}
+
+	bool DualPathTransport::HasGgpoTraffic()
+	{
+		return SteamTransport::Instance().HasGgpoTraffic();
+	}
+
+	GekkoNetAdapter* DualPathTransport::Adapter()
+	{
+		return Initialize() ? &m_adapter : nullptr;
+	}
+
+	void DualPathTransport::AdapterSend(GekkoNetAddress* addr, const char* data, int length)
+	{
+		if (addr == nullptr || addr->data == nullptr || addr->size != sizeof(uint64_t) || data == nullptr || length <= 0)
+			return;
+
+		uint64_t peerSteamId = 0;
+		memcpy(&peerSteamId, addr->data, sizeof(peerSteamId));
+
+		DualPathTransport& self = Instance();
+		if (peerSteamId != self.m_peer)
+			return;
+
+		const bool sendPrimary = self.UsePrimary();
+		const bool sendSecondary = self.UseSecondary();
+
+		if (self.UseEnvelope() && sendSecondary)
+		{
+			if (static_cast<size_t>(length) + kEnvelopeBytes > kMaxPacketBytes)
+				return;
+
+			uint8_t framed[kMaxPacketBytes] = {};
+			const uint16_t seq = self.m_dedup.NextSequence();
+			memcpy(framed, &seq, kEnvelopeBytes);
+			memcpy(framed + kEnvelopeBytes, data, static_cast<size_t>(length));
+			const uint32_t totalLen = static_cast<uint32_t>(length) + static_cast<uint32_t>(kEnvelopeBytes);
+
+			if (sendPrimary)
+				SteamTransport::Instance().SendChannel(peerSteamId, framed, static_cast<int>(totalLen), SteamTransport::kGekkoChannel);
+			self.m_sdr.Send(peerSteamId, framed, totalLen, SteamMessagesTransport::kGekkoChannel);
+			return;
+		}
+
+		if (sendSecondary)
+		{
+			self.m_sdr.Send(peerSteamId, data, static_cast<uint32_t>(length), SteamMessagesTransport::kGekkoChannel);
+			return;
+		}
+
+		SteamTransport::Instance().SendChannel(peerSteamId, data, length, SteamTransport::kGekkoChannel);
+	}
+
+	GekkoNetResult** DualPathTransport::AdapterReceive(int* length)
+	{
+		DualPathTransport& self = Instance();
+		int count = 0;
+		const bool enveloped = self.UseEnvelope() && self.UseSecondary();
+
+		auto pushPayload = [&](uint64_t sender, const uint8_t* raw, uint32_t rawLen, int64_t recvUs,
+			Domain::PacketDeduplicator::Path path)
+		{
+			if (count >= kMaxBatchPackets || sender != self.m_peer || rawLen == 0)
+				return;
+
+			const uint8_t* payload = raw;
+			uint32_t payloadLen = rawLen;
+
+			if (enveloped)
+			{
+				if (rawLen <= kEnvelopeBytes)
+					return;
+
+				uint16_t seq = 0;
+				memcpy(&seq, raw, kEnvelopeBytes);
+				if (!self.m_dedup.Accept(seq, path))
+					return;
+
+				payload = raw + kEnvelopeBytes;
+				payloadLen = rawLen - static_cast<uint32_t>(kEnvelopeBytes);
+			}
+
+			if (payloadLen == 0 || payloadLen > kMaxPacketBytes)
+				return;
+
+			PacketSlot& slot = self.m_pool[count];
+			slot.steamId = sender;
+			memcpy(slot.payload, payload, payloadLen);
+			slot.result.addr.data = &slot.steamId;
+			slot.result.addr.size = sizeof(slot.steamId);
+			slot.result.data = slot.payload;
+			slot.result.data_len = payloadLen;
+			slot.result.recv_time_us = recvUs;
+			self.m_results[count++] = &slot.result;
+		};
+
+		if (self.UseSecondary())
+		{
+			const int got = self.m_sdr.Receive(SteamMessagesTransport::kGekkoChannel, self.m_sdrBatch, 32);
+			for (int i = 0; i < got; ++i)
+				pushPayload(self.m_sdrBatch[i].senderSteamId, self.m_sdrBatch[i].payload, self.m_sdrBatch[i].size,
+					self.m_sdrBatch[i].recvTimeUs, Domain::PacketDeduplicator::Path::Secondary);
+		}
+
+		if (self.UsePrimary() || !self.UseSecondary())
+		{
+			uint8_t buf[kMaxPacketBytes] = {};
+			uint32_t got = 0;
+			uint64_t sender = 0;
+			bool usable = false;
+			for (int i = 0; i < 64 && count < kMaxBatchPackets; ++i)
+			{
+				if (!SteamTransport::Instance().PopChannel(buf, sizeof(buf), got, sender, usable, SteamTransport::kGekkoChannel))
+					break;
+				if (usable)
+					pushPayload(sender, buf, got, 0, Domain::PacketDeduplicator::Path::Primary);
+			}
+		}
+
+		*length = count;
+		return self.m_results;
+	}
+
+	void DualPathTransport::AdapterFree(void*)
+	{
+	}
+}

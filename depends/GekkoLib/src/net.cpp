@@ -84,6 +84,7 @@ float Gekko::NetStats::CalculateAvgRTT()
 void Gekko::NetStats::AddRTT(u16 rtt_ms)
 {
     rtt.push_back(rtt_ms);
+    ++rtt_sample_seq;
     while (rtt.size() > RTT_HISTORY_SIZE) {
         rtt.erase(rtt.begin());
     }

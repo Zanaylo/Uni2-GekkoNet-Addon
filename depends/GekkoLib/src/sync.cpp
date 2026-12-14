@@ -83,6 +83,16 @@ void Gekko::SyncSystem::SetRunaheadMode(bool running_ahead)
     }
 }
 
+bool Gekko::SyncSystem::CanAdvance()
+{
+    for (u8 i = 0; i < _num_players; i++) {
+        if (!_input_buffers[i].CanAdvance(_current_frame)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Gekko::SyncSystem::GetCurrentInputs(std::unique_ptr<u8[]>& inputs, Frame& frame)
 {
     auto all_input = std::make_unique<u8[]>(_input_size * _num_players);

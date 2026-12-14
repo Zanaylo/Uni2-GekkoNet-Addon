@@ -53,5 +53,19 @@ if not exist "%BUILD_DIR%\CMakeCache.txt" (
     if errorlevel 1 exit /b 1
 )
 
+if /I "%ACTION%"=="test" (
+    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target GekkoNetTests
+    if errorlevel 1 exit /b 1
+    "%ROOT%\bin\%CONFIG%\GekkoNetTests.exe"
+    exit /b !errorlevel!
+)
+
+if /I "%ACTION%"=="sim" (
+    "%CMAKE_EXE%" --build "%BUILD_DIR%" --target GekkoNetSimTests
+    if errorlevel 1 exit /b 1
+    "%ROOT%\bin\%CONFIG%\GekkoNetSimTests.exe"
+    exit /b !errorlevel!
+)
+
 "%CMAKE_EXE%" --build "%BUILD_DIR%" --target GekkoNet
 exit /b %errorlevel%

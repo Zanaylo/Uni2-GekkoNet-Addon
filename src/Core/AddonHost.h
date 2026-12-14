@@ -10,13 +10,15 @@ namespace GekkoAddon::Core
 	class AddonHost
 	{
 	public:
+		static constexpr uint32_t kMinApiVersion = 3u;
+		static constexpr uint32_t kGameTextApiVersion = 6u;
+		static constexpr uint32_t kTimingApiVersion = 7u;
+
 		bool Bind(const Uni2AddonHost* host);
 		void Reset();
 
 		bool IsBound() const { return m_bound; }
 		const Uni2AddonHost* Raw() const { return m_bound ? &m_host : nullptr; }
-		uint32_t ApiVersion() const { return m_bound ? m_host.apiVersion : 0u; }
-		const char* ModRootDir() const { return m_bound ? m_host.modRootDir : nullptr; }
 
 		void Log(int level, const char* fmt, ...) const;
 		void ShowToast(bool enabled, int kind, const char* fmt, ...) const;
@@ -42,32 +44,31 @@ namespace GekkoAddon::Core
 		void WriteDwordRva(uintptr_t rva, uint32_t value) const;
 
 		uint64_t GetLocalSteamId() const;
-		bool GetLobbyMemberData(uint64_t steamId, const char* key, char* outBuf, size_t outSize) const;
 		int GetConfigInt(const char* section, const char* key, int fallback) const;
-		void SetConfigInt(const char* section, const char* key, int value) const;
+		bool GetConfigString(const char* section, const char* key, const char* fallback, char* outBuf,
+			size_t outSize) const;
 
 		bool CreateHook(void* target, void* detour, void** original, const char* label) const;
 		void SetHookEnabled(void* target, bool enabled) const;
-		void SetOverlayBlocksInput(bool block) const;
 
-		void* GetD3D9Device() const;
-		int GetRawScene() const;
 		bool IsInMatch() const;
-		bool IsOnline() const;
-		bool IsSpectatorStoreHeld() const;
-		void GetNetplaySummary(
-			int& outBackend,
-			bool& outSynchronizing,
-			int& outPeerState,
-			int& outSpectators,
-			bool& outInRoom,
-			int& outRoomSize) const;
 
 		void RegisterNetSessionProvider(Uni2QueryNetSessionFn cb, void* user) const;
-		void RegisterConfirmedInputProvider(
-			Uni2GetConfirmedFrameFn getConfirmed,
-			Uni2ReadConfirmedInputFn readInput,
+		void RegisterConfirmedInputProvider(Uni2GetConfirmedFrameFn getConfirmed, Uni2ReadConfirmedInputFn readInput,
 			void* user) const;
+
+		bool CanDrawGameText() const;
+		bool DrawGameText(int align, int x, int y, const char* text, uint32_t colour, int layer, int scale) const;
+
+		bool GetDisplayTimingInfo(double& outRefreshHz, int& outRefreshesPerFrame) const;
+		void SetDisplayPhaseOffsetNs(int64_t offsetNs) const;
+		int GetRoundIndex() const;
+
+		void SetCatchUp(bool (__stdcall* cb)(void* user), void* user) const;
+		void SetPresentSkip(bool (__stdcall* cb)(void* user), void* user) const;
+		void SetSessionBuilder(bool (__stdcall* cb)(void* holder, void* user), void* user) const;
+		bool AddMainMenuButton(const char* id, const char* label, const char* summary,
+			void (__stdcall* onToggle)(void*), bool (__stdcall* isOpen)(void*), void* user) const;
 
 		static AddonHost& Instance();
 

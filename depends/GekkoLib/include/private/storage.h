@@ -24,6 +24,8 @@ namespace Gekko {
 
 		StateEntry* GetRunaheadState();
 
+		u32 Capacity() const { return _max_num_states; }
+
 	private:
 		u32 _max_num_states;
 

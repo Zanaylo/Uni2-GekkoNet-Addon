@@ -6,7 +6,6 @@
 #include "Infra/GgpoAbi.h"
 #include "Infra/ITransport.h"
 
-#include <Addons/AddonApi.h>
 #include <Windows.h>
 
 #include <atomic>
@@ -17,26 +16,17 @@ namespace GekkoAddon::Session
 	class HybridSession;
 	class HybridSpectatorSession;
 
-	using SpectatorFactoryCallFn = int (__cdecl*)(
-		void** outSession,
-		Infra::GgpoCallbacks* callbacks,
-		const char* game,
-		uint32_t numPlayers,
-		uint32_t inputSize,
-		uint32_t localPort,
-		const char* hostIp,
-		uint32_t hostPort,
-		uint32_t hostSteamLow,
-		uint32_t hostSteamHigh);
-
 	struct PendingSessionContext
 	{
 		bool armed = false;
+		bool spectatorArmed = false;
 		uint64_t localSteamId = 0;
 		uint64_t remoteSteamId = 0;
-		Domain::LobbyPeerKnowledge lobbyKnowledge = Domain::LobbyPeerKnowledge::Unknown;
+		uint64_t lobbyId = 0;
+		uint64_t spectatorSteamIds[Core::kMaxRoomSpectators] = {};
 		int spectatorCount = 0;
-		uint64_t spectators[Core::kMaxSpectators] = {};
+		Domain::LobbyPeerKnowledge lobbyKnowledge = Domain::LobbyPeerKnowledge::Unknown;
+		Core::Config config;
 	};
 
 	class SessionRegistry
@@ -47,15 +37,20 @@ namespace GekkoAddon::Session
 		void LockShared() { AcquireSRWLockShared(&m_lock); }
 		void UnlockShared() { ReleaseSRWLockShared(&m_lock); }
 
-		void SetActiveP2P(HybridSession* session)
+		void SetActive(HybridSession* session) { m_active.store(session, std::memory_order_release); }
+
+		void ClearActiveIfMatches(HybridSession* session)
 		{
-			m_activeP2P.store(session, std::memory_order_release);
+			if (m_active.load(std::memory_order_acquire) == session)
+				m_active.store(nullptr, std::memory_order_release);
 		}
 
-		void ClearActiveP2PIfMatches(HybridSession* session)
+		HybridSession* Active() const { return m_active.load(std::memory_order_acquire); }
+
+		HybridSession* ActiveMatching(uintptr_t sessionPtr) const
 		{
-			if (m_activeP2P.load(std::memory_order_acquire) == session)
-				m_activeP2P.store(nullptr, std::memory_order_release);
+			HybridSession* const active = Active();
+			return reinterpret_cast<uintptr_t>(active) == sessionPtr ? active : nullptr;
 		}
 
 		void SetActiveSpectator(HybridSpectatorSession* session)
@@ -69,41 +64,44 @@ namespace GekkoAddon::Session
 				m_activeSpectator.store(nullptr, std::memory_order_release);
 		}
 
-		void ClearAll()
-		{
-			LockExclusive();
-			m_activeP2P.store(nullptr, std::memory_order_release);
-			m_activeSpectator.store(nullptr, std::memory_order_release);
-			UnlockExclusive();
-		}
-
-		HybridSession* ActiveP2P() const
-		{
-			return m_activeP2P.load(std::memory_order_acquire);
-		}
-
 		HybridSpectatorSession* ActiveSpectator() const
 		{
 			return m_activeSpectator.load(std::memory_order_acquire);
 		}
 
+		HybridSpectatorSession* ActiveSpectatorMatching(uintptr_t sessionPtr) const
+		{
+			HybridSpectatorSession* const active = ActiveSpectator();
+			return reinterpret_cast<uintptr_t>(active) == sessionPtr ? active : nullptr;
+		}
+
 	private:
 		SRWLOCK m_lock = SRWLOCK_INIT;
-		std::atomic<HybridSession*> m_activeP2P{ nullptr };
+		std::atomic<HybridSession*> m_active{ nullptr };
 		std::atomic<HybridSpectatorSession*> m_activeSpectator{ nullptr };
+	};
+
+	class SharedLock
+	{
+	public:
+		explicit SharedLock(SessionRegistry& registry) : m_registry(registry) { m_registry.LockShared(); }
+		~SharedLock() { m_registry.UnlockShared(); }
+
+		SharedLock(const SharedLock&) = delete;
+		SharedLock& operator=(const SharedLock&) = delete;
+
+	private:
+		SessionRegistry& m_registry;
 	};
 
 	struct SessionDependencies
 	{
 		Core::AddonHost* host = nullptr;
 		Infra::ITransport* transport = nullptr;
-		const Core::Config* config = nullptr;
 		SessionRegistry* registry = nullptr;
 
 		Infra::Peer2PeerCtorFn origPeer2PeerCtor = nullptr;
 		Infra::OperatorDeleteSizedFn fnOperatorDelete = nullptr;
 		Infra::SerializeBattleStateFn fnSerializeState = nullptr;
-		SpectatorFactoryCallFn callOrigSpectatorFactory = nullptr;
-		void* origSpectatorFactoryPtr = nullptr;
 	};
 }

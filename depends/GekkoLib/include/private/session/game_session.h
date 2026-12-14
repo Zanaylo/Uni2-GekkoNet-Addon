@@ -25,6 +25,8 @@ namespace Gekko {
 
         void SetInputPredictionWindow(u8 window) override;
 
+        void SetSaveStride(u8 stride) override;
+
         void SetNetAdapter(GekkoNetAdapter* adapter) override;
 
         i32 AddActor(GekkoPlayerType type, GekkoNetAddress* addr) override;
@@ -40,6 +42,16 @@ namespace Gekko {
         GekkoSessionEvent** Events(i32* count) override;
 
         f32 FramesAhead() override;
+
+        void SetTickTimeUs(i64 tick_time_us) override;
+
+        i32 LastPhaseWasteUs() override;
+
+        i32 RemotePhaseWasteUs() override;
+
+        f32 LiveRttMs() override;
+
+        f32 LastRttSampleMs(u32* out_seq) override;
 
         i32 ConfirmedFrame() override;
 
@@ -106,6 +118,10 @@ namespace Gekko {
 
 		Frame GetConfirmedFrame();
 
+		bool ShouldSaveFrame(Frame frame) const;
+
+		Frame FindSavedSyncFrame(Frame target_frame);
+
 		bool ShouldStallAdvance();
 
         void SendSessionHealthCheck();
@@ -138,6 +154,10 @@ namespace Gekko {
 		u8 _runahead_frames;
 
 		u8 _input_prediction_window;
+
+		u8 _save_stride;
+
+		i64 _tick_time_us;
 
 		Frame _health_frame;
 

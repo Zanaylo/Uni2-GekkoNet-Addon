@@ -25,6 +25,8 @@ namespace Gekko {
 
 		void SetRunaheadMode(bool running_ahead);
 
+		bool CanAdvance();
+
 		bool GetSpectatorInputs(std::unique_ptr<u8[]>& inputs, Frame frame);
 
 		bool GetLocalInput(Handle player, std::unique_ptr<u8[]>& input, Frame frame);

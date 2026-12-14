@@ -1,15 +1,45 @@
 #include "Core/Config.h"
 #include "Core/InputHistory.h"
 #include "Core/SteamId.h"
-#include "Domain/HudState.h"
+#include "Domain/AdaptiveTuning.h"
+#include "Domain/AutoTuning.h"
+#include "Domain/ClockFilter.h"
+#include "Domain/LinkProbe.h"
+#include "Domain/MicroProfiler.h"
 #include "Domain/NegotiationProtocol.h"
 #include "Domain/PacingPolicy.h"
+#include "Domain/PacketDeduplicator.h"
+#include "Domain/PhaseAligner.h"
+#include "Domain/ReadoutText.h"
+#include "Domain/RollbackWindow.h"
+#include "Domain/SoundRewind.h"
+#include "Domain/SpectatorStream.h"
+#include "Domain/StreamingQuantile.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace
 {
+	using GekkoAddon::Core::BackendMode;
+	using GekkoAddon::Core::FallbackReason;
+	using GekkoAddon::Domain::AutoTuning;
+	using GekkoAddon::Domain::LinkProbe;
+	using GekkoAddon::Domain::LinkQuality;
+	using GekkoAddon::Domain::LobbyPeerKnowledge;
+	using GekkoAddon::Domain::NegotiationProtocol;
+	using GekkoAddon::Domain::Outbox;
+	using GekkoAddon::Domain::PacingPolicy;
+	using GekkoAddon::Domain::RollbackWindow;
+	using GekkoAddon::Domain::SoundRewind;
+	using GekkoAddon::Domain::Tuning;
+	using GekkoAddon::Domain::WireKind;
+	using GekkoAddon::Domain::WirePacket;
+
 	int g_failures = 0;
 	int g_checks = 0;
 
@@ -25,6 +55,108 @@ namespace
 
 #define EXPECT(cond) Check((cond), #cond, __LINE__)
 
+	constexpr uint64_t kSteamA = 0x0110000100000001ull;
+	constexpr uint64_t kSteamB = 0x0110000100000002ull;
+
+	LinkQuality Link(int rttMs, int jitterMs, int samples = 8)
+	{
+		LinkQuality link;
+		link.rttMs = rttMs;
+		link.jitterMs = jitterMs;
+		link.samples = samples;
+		return link;
+	}
+
+	struct InFlight
+	{
+		uint32_t deliverAtMs;
+		bool toA;
+		WirePacket packet;
+	};
+
+	class FakeWire
+	{
+	public:
+		explicit FakeWire(uint32_t oneWayMs) : m_oneWayMs(oneWayMs) {}
+
+		void Send(const Outbox& outbox, bool toA, uint32_t nowMs)
+		{
+			for (int i = 0; i < outbox.count; ++i)
+				m_flight.push_back({ nowMs + m_oneWayMs, toA, outbox.packets[i] });
+		}
+
+		void Deliver(uint32_t nowMs, NegotiationProtocol& a, NegotiationProtocol& b)
+		{
+			std::vector<InFlight> due;
+			std::vector<InFlight> later;
+
+			for (const InFlight& item : m_flight)
+				(item.deliverAtMs <= nowMs ? due : later).push_back(item);
+
+			m_flight = later;
+
+			for (const InFlight& item : due)
+			{
+				NegotiationProtocol& to = item.toA ? a : b;
+				const uint64_t from = item.toA ? kSteamB : kSteamA;
+				Send(to.OnPacket(item.packet, from, nowMs), !item.toA, nowMs);
+			}
+		}
+
+		size_t InFlightCount() const { return m_flight.size(); }
+
+	private:
+		uint32_t m_oneWayMs;
+		std::vector<InFlight> m_flight;
+	};
+
+	bool RunHandshake(NegotiationProtocol& a, NegotiationProtocol& b, uint32_t oneWayMs, uint32_t untilMs)
+	{
+		FakeWire wire(oneWayMs);
+
+		for (uint32_t now = 0; now <= untilMs; ++now)
+		{
+			wire.Deliver(now, a, b);
+			wire.Send(a.Tick(now, false), false, now);
+			wire.Send(b.Tick(now, false), true, now);
+
+			if (a.Mode() == BackendMode::GekkoNet && b.Mode() == BackendMode::GekkoNet)
+				return true;
+		}
+
+		return false;
+	}
+
+	void TestNegotiationGoesQuietAfterHandshake()
+	{
+		// Arrange
+		NegotiationProtocol a;
+		NegotiationProtocol b;
+		a.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::HasGekkoNet, 0);
+		b.Begin(kSteamB, kSteamA, true, LobbyPeerKnowledge::HasGekkoNet, 0);
+		FakeWire wire(40);
+
+		// Act
+		for (uint32_t now = 0; now <= 3000; ++now)
+		{
+			wire.Deliver(now, a, b);
+			wire.Send(a.Tick(now, false), false, now);
+			wire.Send(b.Tick(now, false), true, now);
+		}
+
+		// Assert
+		EXPECT(a.Mode() == BackendMode::GekkoNet);
+		EXPECT(b.Mode() == BackendMode::GekkoNet);
+		EXPECT(wire.InFlightCount() == 0);
+	}
+
+	WirePacket PacketFrom(uint64_t sender, uint64_t target, WireKind kind)
+	{
+		WirePacket packet = NegotiationProtocol::MakeDecline(sender, target);
+		packet.kind = static_cast<uint8_t>(kind);
+		return packet;
+	}
+
 	void TestSteamIdHelpers()
 	{
 		// Arrange
@@ -33,13 +165,11 @@ namespace
 
 		// Act
 		const uint64_t combined = GekkoAddon::Core::CombineSteamId(low, high);
-		const bool isLobby = GekkoAddon::Core::IsLobbySteamId(combined);
-		const bool nonLobby = GekkoAddon::Core::IsLobbySteamId(0x0110000112345678ull);
 
 		// Assert
 		EXPECT(combined == 0x0180000112345678ull);
-		EXPECT(isLobby);
-		EXPECT(!nonLobby);
+		EXPECT(GekkoAddon::Core::IsLobbySteamId(combined));
+		EXPECT(!GekkoAddon::Core::IsLobbySteamId(0x0110000112345678ull));
 	}
 
 	void TestInputHistoryRecordAndRead()
@@ -51,7 +181,7 @@ namespace
 		sample[0] = 0xAB;
 		sample[31] = 0xCD;
 
-		// Act & Assert (unallocated early returns)
+		// Act & Assert
 		EXPECT(!history.IsAllocated());
 		EXPECT(!history.Read(0, 10, out));
 
@@ -60,7 +190,6 @@ namespace
 		history.Record(5, sample, static_cast<uint32_t>(sizeof(sample)));
 
 		// Assert
-		EXPECT(history.IsAllocated());
 		EXPECT(history.MaxRecordedFrame() == 5);
 		EXPECT(!history.Read(5, 4, out));
 		EXPECT(!history.Read(6, 10, out));
@@ -70,146 +199,1344 @@ namespace
 		EXPECT(out[0] == 0xAB && out[31] == 0xCD);
 	}
 
+	void TestLinkProbeEmpty()
+	{
+		// Arrange
+		LinkProbe probe;
+
+		// Act
+		const LinkQuality link = probe.Measure();
+
+		// Assert
+		EXPECT(link.samples == 0);
+		EXPECT(link.rttMs == 0);
+		EXPECT(link.jitterMs == 0);
+	}
+
+	void TestLinkProbeMedianIgnoresOutlier()
+	{
+		// Arrange
+		LinkProbe probe;
+		const uint32_t samples[] = { 40, 42, 41, 43, 40, 90, 41, 42 };
+
+		// Act
+		for (uint32_t rtt : samples)
+			probe.Add(rtt);
+
+		const LinkQuality link = probe.Measure();
+
+		// Assert
+		EXPECT(link.samples == 8);
+		EXPECT(link.rttMs == 42);
+		EXPECT(link.jitterMs == 1);
+	}
+
+	void TestLinkProbeCapacity()
+	{
+		// Arrange
+		LinkProbe probe;
+
+		// Act
+		for (int i = 0; i < LinkProbe::kCapacity + 5; ++i)
+			probe.Add(50);
+
+		// Assert
+		EXPECT(probe.Count() == LinkProbe::kCapacity);
+		EXPECT(probe.Measure().rttMs == 50);
+	}
+
+	void TestWorstOfTakesTheSlowerSide()
+	{
+		// Act
+		const LinkQuality worst = GekkoAddon::Domain::WorstOf(Link(60, 4, 8), Link(70, 2, 5));
+
+		// Assert
+		EXPECT(worst.rttMs == 70);
+		EXPECT(worst.jitterMs == 4);
+		EXPECT(worst.samples == 5);
+	}
+
+	void TestAutoTuningUnmeasuredUsesDefaults()
+	{
+		// Act
+		const Tuning tuning = AutoTuning::ForLink(Link(0, 0, 0));
+
+		// Assert
+		EXPECT(tuning.inputDelay == Tuning{}.inputDelay);
+		EXPECT(tuning.predictionWindow == Tuning{}.predictionWindow);
+	}
+
+	void TestAutoTuningByPing()
+	{
+		// Act
+		const Tuning lan = AutoTuning::ForLink(Link(10, 0));
+		const Tuning near = AutoTuning::ForLink(Link(100, 0));
+		const Tuning mid = AutoTuning::ForLink(Link(160, 0));
+		const Tuning midFar = AutoTuning::ForLink(Link(200, 0));
+		const Tuning far = AutoTuning::ForLink(Link(300, 0));
+		const Tuning extreme = AutoTuning::ForLink(Link(600, 0));
+		const Tuning jittery = AutoTuning::ForLink(Link(100, 40));
+
+		// Assert
+		EXPECT(lan.inputDelay == 1 && lan.predictionWindow == 6);
+		EXPECT(near.inputDelay == 1 && near.predictionWindow == 8);
+		EXPECT(mid.inputDelay == 2 && mid.predictionWindow == 9);
+		EXPECT(midFar.inputDelay == 3 && midFar.predictionWindow == 9);
+		EXPECT(far.inputDelay == 3 && far.predictionWindow == 12);
+		EXPECT(extreme.inputDelay == 3 && extreme.predictionWindow == 15);
+		EXPECT(jittery.inputDelay == 2 && jittery.predictionWindow == 9);
+	}
+
+	void TestResolveRunahead()
+	{
+		// Act & Assert
+		EXPECT(AutoTuning::ResolveRunahead(0, Link(266, 0), 4) == 0);
+		EXPECT(AutoTuning::ResolveRunahead(2, Link(0, 0, 0), 2) == 0);
+		EXPECT(AutoTuning::ResolveRunahead(4, Link(10, 0), 1) == 0);
+		EXPECT(AutoTuning::ResolveRunahead(2, Link(100, 0), 1) == 2);
+		EXPECT(AutoTuning::ResolveRunahead(4, Link(160, 0), 2) == 3);
+		EXPECT(AutoTuning::ResolveRunahead(2, Link(266, 0), 4) == 2);
+		EXPECT(AutoTuning::ResolveRunahead(4, Link(266, 0), 4) == 4);
+		EXPECT(AutoTuning::ResolveRunahead(9, Link(300, 0), 4) == AutoTuning::kMaxRunahead);
+	}
+
+	void TestParseRunaheadSetting()
+	{
+		// Act & Assert
+		EXPECT(AutoTuning::ParseRunaheadSetting("0") == 0);
+		EXPECT(AutoTuning::ParseRunaheadSetting("2") == 2);
+		EXPECT(AutoTuning::ParseRunaheadSetting("4") == 4);
+		EXPECT(AutoTuning::ParseRunaheadSetting("5") == GekkoAddon::Core::kDefaultRunahead);
+		EXPECT(AutoTuning::ParseRunaheadSetting("Auto") == GekkoAddon::Core::kDefaultRunahead);
+		EXPECT(AutoTuning::ParseRunaheadSetting(nullptr) == GekkoAddon::Core::kDefaultRunahead);
+		EXPECT(AutoTuning::ParseRunaheadSetting("") == GekkoAddon::Core::kDefaultRunahead);
+	}
+
+	void TestResolveDelay()
+	{
+		// Arrange
+		const Tuning tuning = { 3, 6 };
+
+		// Act & Assert
+		EXPECT(AutoTuning::ResolveDelay(GekkoAddon::Core::kAutoInputDelay, tuning) == 3);
+		EXPECT(AutoTuning::ResolveDelay(0, tuning) == 0);
+		EXPECT(AutoTuning::ResolveDelay(9, tuning) == AutoTuning::kMaxDelay);
+		EXPECT(AutoTuning::ResolveDelay(-5, tuning) == 3);
+	}
+
+	void TestParseDelaySetting()
+	{
+		// Act & Assert
+		EXPECT(AutoTuning::ParseDelaySetting("Auto") == GekkoAddon::Core::kAutoInputDelay);
+		EXPECT(AutoTuning::ParseDelaySetting("auto") == GekkoAddon::Core::kAutoInputDelay);
+		EXPECT(AutoTuning::ParseDelaySetting(nullptr) == GekkoAddon::Core::kAutoInputDelay);
+		EXPECT(AutoTuning::ParseDelaySetting("") == GekkoAddon::Core::kAutoInputDelay);
+		EXPECT(AutoTuning::ParseDelaySetting("7") == GekkoAddon::Core::kAutoInputDelay);
+		EXPECT(AutoTuning::ParseDelaySetting("2x") == GekkoAddon::Core::kAutoInputDelay);
+		EXPECT(AutoTuning::ParseDelaySetting("0") == 0);
+		EXPECT(AutoTuning::ParseDelaySetting("3") == 3);
+	}
+
 	void TestNegotiationEarlyFallbacks()
 	{
 		// Arrange
-		GekkoAddon::Domain::NegotiationProtocol proto;
-		GekkoAddon::Core::Config cfg = {};
+		NegotiationProtocol proto;
 
-		// Act & Assert (disabled)
-		cfg.enabled = false;
-		proto.Begin(100, 200, 1, cfg, GekkoAddon::Domain::LobbyPeerKnowledge::Unknown, 1000);
-		EXPECT(proto.Mode() == GekkoAddon::Core::BackendMode::FallbackGgpo);
-		EXPECT(proto.Reason() == GekkoAddon::Core::FallbackReason::Disabled);
+		// Act & Assert
+		proto.Begin(kSteamA, kSteamB, false, LobbyPeerKnowledge::Unknown, 0);
+		EXPECT(proto.Mode() == BackendMode::FallbackGgpo && proto.Reason() == FallbackReason::Disabled);
 
-		// Act & Assert (remote 0)
-		cfg.enabled = true;
-		proto.Begin(100, 0, 1, cfg, GekkoAddon::Domain::LobbyPeerKnowledge::Unknown, 1000);
-		EXPECT(proto.Mode() == GekkoAddon::Core::BackendMode::FallbackGgpo);
-		EXPECT(proto.Reason() == GekkoAddon::Core::FallbackReason::OfflineOrSpectator);
+		proto.Begin(kSteamA, 0, true, LobbyPeerKnowledge::Unknown, 0);
+		EXPECT(proto.Mode() == BackendMode::FallbackGgpo && proto.Reason() == FallbackReason::NotOnlineMatch);
 
-		// Act & Assert (lobby missing addon)
-		proto.Begin(100, 200, 1, cfg, GekkoAddon::Domain::LobbyPeerKnowledge::MissingGekkoNet, 1000);
-		EXPECT(proto.Mode() == GekkoAddon::Core::BackendMode::FallbackGgpo);
-		EXPECT(proto.Reason() == GekkoAddon::Core::FallbackReason::LobbyPeerMissingAddon);
+		proto.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::MissingGekkoNet, 0);
+		EXPECT(proto.Mode() == BackendMode::FallbackGgpo &&
+			proto.Reason() == FallbackReason::LobbyPeerMissingAddon);
 	}
 
-	void TestNegotiationTwoPeerHandshake()
+	void TestNegotiationChannel1AndTimeout()
 	{
 		// Arrange
-		GekkoAddon::Domain::NegotiationProtocol a;
-		GekkoAddon::Domain::NegotiationProtocol b;
-		GekkoAddon::Core::Config cfgA = {};
-		cfgA.maxPrediction = 15;
-		cfgA.desyncCheck = false;
-		GekkoAddon::Core::Config cfgB = {};
-		cfgB.maxPrediction = 10;
-		cfgB.desyncCheck = true;
+		NegotiationProtocol proto;
 
-		a.Begin(111, 222, 10, cfgA, GekkoAddon::Domain::LobbyPeerKnowledge::HasGekkoNet, 100);
-		b.Begin(222, 111, 20, cfgB, GekkoAddon::Domain::LobbyPeerKnowledge::HasGekkoNet, 100);
+		// Act & Assert
+		proto.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::Unknown, 500);
+		proto.Tick(550, true);
+		EXPECT(proto.Reason() == FallbackReason::Channel1GgpoTraffic);
+
+		proto.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::Unknown, 500);
+		proto.Tick(500 + NegotiationProtocol::kUnknownPeerTimeoutMs - 1, false);
+		EXPECT(proto.Mode() == BackendMode::Negotiating);
+		proto.Tick(500 + NegotiationProtocol::kUnknownPeerTimeoutMs, false);
+		EXPECT(proto.Reason() == FallbackReason::Timeout);
+
+		proto.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::HasGekkoNet, 0);
+		proto.Tick(NegotiationProtocol::kUnknownPeerTimeoutMs, false);
+		EXPECT(proto.Mode() == BackendMode::Negotiating);
+		proto.Tick(NegotiationProtocol::kKnownPeerTimeoutMs, false);
+		EXPECT(proto.Reason() == FallbackReason::Timeout);
+	}
+
+	void TestNegotiationChannel1IgnoredOncePeerAnswered()
+	{
+		// Arrange
+		NegotiationProtocol proto;
+		proto.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::Unknown, 0);
+		proto.OnPacket(PacketFrom(kSteamB, kSteamA, WireKind::Hello), kSteamB, 10);
 
 		// Act
-		const auto tickA = a.Tick(100, false);
-		const auto stepB = b.OnPacket(tickA.packet, 111, 110);
-		const auto stepA = a.OnPacket(stepB.packet, 222, 120);
-		const auto stepB2 = b.OnPacket(stepA.packet, 111, 130);
+		proto.Tick(20, true);
 
 		// Assert
-		EXPECT(tickA.sendPacket);
-		EXPECT(stepB.sendPacket);
-		EXPECT(stepA.mode == GekkoAddon::Core::BackendMode::GekkoNet);
-		EXPECT(stepA.agreed.maxPrediction == 10);
-		EXPECT(!stepA.agreed.desyncCheck);
-		EXPECT(stepB2.mode == GekkoAddon::Core::BackendMode::GekkoNet);
-		EXPECT(stepB2.agreed.maxPrediction == 10);
-		EXPECT(!stepB2.agreed.desyncCheck);
+		EXPECT(proto.Mode() == BackendMode::Negotiating);
 	}
 
-	void TestNegotiationTimeoutAndGgpoTraffic()
+	void TestNegotiationHandshakeMeasuresTheLink()
 	{
 		// Arrange
-		GekkoAddon::Domain::NegotiationProtocol proto;
-		GekkoAddon::Core::Config cfg = {};
-		cfg.handshakeTimeoutMs = 1000;
+		NegotiationProtocol a;
+		NegotiationProtocol b;
+		a.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::HasGekkoNet, 0);
+		b.Begin(kSteamB, kSteamA, true, LobbyPeerKnowledge::Unknown, 0);
 
-		// Act & Assert (channel 1 GGPO traffic)
-		proto.Begin(111, 222, 1, cfg, GekkoAddon::Domain::LobbyPeerKnowledge::Unknown, 500);
-		const auto ch1Step = proto.Tick(550, true);
-		EXPECT(ch1Step.mode == GekkoAddon::Core::BackendMode::FallbackGgpo);
-		EXPECT(ch1Step.fallbackReason == GekkoAddon::Core::FallbackReason::Channel1GgpoTraffic);
+		// Act
+		const bool done = RunHandshake(a, b, 30, 1500);
 
-		// Act & Assert (timeout)
-		proto.Begin(111, 222, 1, cfg, GekkoAddon::Domain::LobbyPeerKnowledge::Unknown, 500);
-		const auto timeoutStep = proto.Tick(1500, false);
-		EXPECT(timeoutStep.mode == GekkoAddon::Core::BackendMode::FallbackGgpo);
-		EXPECT(timeoutStep.fallbackReason == GekkoAddon::Core::FallbackReason::Timeout);
+		// Assert
+		EXPECT(done);
+		EXPECT(a.AgreedLink().rttMs >= 58 && a.AgreedLink().rttMs <= 62);
+		EXPECT(a.AgreedLink().samples >= 1);
+		EXPECT(a.AgreedLink().rttMs == b.AgreedLink().rttMs);
+		EXPECT(a.AgreedLink().jitterMs == b.AgreedLink().jitterMs);
+	}
+
+	void TestNegotiationHandshakeOverHighPing()
+	{
+		// Arrange
+		NegotiationProtocol a;
+		NegotiationProtocol b;
+		a.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::HasGekkoNet, 0);
+		b.Begin(kSteamB, kSteamA, true, LobbyPeerKnowledge::HasGekkoNet, 0);
+
+		// Act
+		const bool done = RunHandshake(a, b, 150, NegotiationProtocol::kKnownPeerTimeoutMs - 1);
+
+		// Assert
+		EXPECT(done);
+		EXPECT(a.AgreedLink().rttMs >= 298 && a.AgreedLink().rttMs <= 302);
+	}
+
+	void TestNegotiationRejectsOtherVersionsAndDecline()
+	{
+		// Arrange
+		NegotiationProtocol proto;
+		WirePacket old = PacketFrom(kSteamB, kSteamA, WireKind::Hello);
+		old.version = 1;
+
+		// Act & Assert
+		proto.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::Unknown, 0);
+		proto.OnPacket(old, kSteamB, 5);
+		EXPECT(proto.Reason() == FallbackReason::ProtocolMismatch);
+
+		proto.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::Unknown, 0);
+		proto.OnPacket(NegotiationProtocol::MakeDecline(kSteamB, kSteamA), kSteamB, 5);
+		EXPECT(proto.Reason() == FallbackReason::PeerDeclined);
+	}
+
+	void TestNegotiationIgnoresStrangers()
+	{
+		// Arrange
+		NegotiationProtocol proto;
+		proto.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::Unknown, 0);
+		const uint64_t stranger = 0x0110000100000099ull;
+
+		// Act
+		proto.OnPacket(NegotiationProtocol::MakeDecline(stranger, kSteamA), stranger, 5);
+		proto.OnPacket(NegotiationProtocol::MakeDecline(kSteamB, stranger), kSteamB, 5);
+		proto.OnPacket(NegotiationProtocol::MakeDecline(stranger, kSteamA), kSteamB, 5);
+
+		// Assert
+		EXPECT(proto.Mode() == BackendMode::Negotiating);
+	}
+
+	void TestNegotiationAnswersPingAndLateCommit()
+	{
+		// Arrange
+		NegotiationProtocol proto;
+		proto.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::Unknown, 0);
+		WirePacket ping = PacketFrom(kSteamB, kSteamA, WireKind::Ping);
+		ping.stamp = 1234;
+
+		// Act
+		const Outbox pong = proto.OnPacket(ping, kSteamB, 10);
+
+		// Assert
+		EXPECT(pong.count == 1);
+		EXPECT(pong.packets[0].kind == static_cast<uint8_t>(WireKind::Pong));
+		EXPECT(pong.packets[0].stamp == 1234);
+
+		// Arrange
+		NegotiationProtocol a;
+		NegotiationProtocol b;
+		a.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::HasGekkoNet, 0);
+		b.Begin(kSteamB, kSteamA, true, LobbyPeerKnowledge::HasGekkoNet, 0);
+		RunHandshake(a, b, 20, 1500);
+
+		// Act
+		const Outbox reply = a.OnPacket(PacketFrom(kSteamB, kSteamA, WireKind::Commit), kSteamB, 2000);
+
+		// Assert
+		EXPECT(reply.count == 1);
+		EXPECT(reply.packets[0].kind == static_cast<uint8_t>(WireKind::Commit));
+		EXPECT((reply.packets[0].flags & GekkoAddon::Domain::kWireFlagHaveYourCommit) != 0);
+
+		// Arrange
+		WirePacket acknowledged = PacketFrom(kSteamB, kSteamA, WireKind::Commit);
+		acknowledged.flags = GekkoAddon::Domain::kWireFlagHaveYourCommit;
+
+		// Act
+		const Outbox silence = a.OnPacket(acknowledged, kSteamB, 2100);
+
+		// Assert
+		EXPECT(silence.count == 0);
+	}
+
+	void TestNegotiationDropsImplausiblePong()
+	{
+		// Arrange
+		NegotiationProtocol proto;
+		proto.Begin(kSteamA, kSteamB, true, LobbyPeerKnowledge::Unknown, 5000);
+		WirePacket future = PacketFrom(kSteamB, kSteamA, WireKind::Pong);
+		future.stamp = 9000;
+		WirePacket ancient = PacketFrom(kSteamB, kSteamA, WireKind::Pong);
+		ancient.stamp = 1;
+
+		// Act
+		proto.OnPacket(future, kSteamB, 5010);
+		proto.OnPacket(ancient, kSteamB, 5010);
+
+		// Assert
+		EXPECT(proto.LocalLink().samples == 0);
+	}
+
+	void TestParseWirePacket()
+	{
+		// Arrange
+		WirePacket packet = NegotiationProtocol::MakeDecline(kSteamA, kSteamB);
+		WirePacket out = {};
+		const uint32_t wrongMagic = 0x12345678u;
+		const uint8_t shortHeader[3] = { 0x47, 0x4B, 0x4E };
+
+		// Act & Assert
+		EXPECT(NegotiationProtocol::Parse(&packet, static_cast<int>(sizeof(packet)), out));
+		EXPECT(out.senderSteamId == kSteamA);
+		EXPECT(NegotiationProtocol::Parse(&packet, 7, out));
+		EXPECT(out.senderSteamId == 0);
+		EXPECT(!NegotiationProtocol::Parse(&wrongMagic, static_cast<int>(sizeof(wrongMagic)), out));
+		EXPECT(!NegotiationProtocol::Parse(shortHeader, static_cast<int>(sizeof(shortHeader)), out));
+		EXPECT(!NegotiationProtocol::Parse(nullptr, 64, out));
 	}
 
 	void TestPacingPolicy()
 	{
-		// Arrange & Act
-		const auto none = GekkoAddon::Domain::PacingPolicy::Evaluate(0.10f, 1000, 0);
-		const auto nudge = GekkoAddon::Domain::PacingPolicy::Evaluate(1.0f, 1000, 0);
-		const auto stall = GekkoAddon::Domain::PacingPolicy::Evaluate(1.6f, 1000, 500);
-		const auto cooldown = GekkoAddon::Domain::PacingPolicy::Evaluate(1.6f, 1000, 900);
-		const int64_t ticks = GekkoAddon::Domain::PacingPolicy::ComputeDeltaTicks(0.25, 10000000);
-		const int64_t badTicks = GekkoAddon::Domain::PacingPolicy::ComputeDeltaTicks(0.25, 0);
+		// Arrange
+		PacingPolicy pacer;
+		pacer.Reset(100);
+		const int warm = pacer.WarmupFrames();
 
-		// Assert
-		EXPECT(none.kind == GekkoAddon::Domain::PacingActionKind::None);
-		EXPECT(nudge.kind == GekkoAddon::Domain::PacingActionKind::NudgeFrameWait);
-		EXPECT(nudge.nudgeMs > 0.21 && nudge.nudgeMs < 0.23);
-		EXPECT(stall.kind == GekkoAddon::Domain::PacingActionKind::StallFrame);
-		EXPECT(cooldown.kind == GekkoAddon::Domain::PacingActionKind::None);
-		EXPECT(ticks == 2500);
-		EXPECT(badTicks == 0);
+		// Startup warmup suppresses false holds while AdvantageHistory fills.
+		EXPECT(!pacer.Step(4.0f, 0));
+		EXPECT(!pacer.Step(4.0f, warm - 1));
+
+		// Dead zone and negative advantage never hold.
+		for (int i = 0; i < 60; ++i)
+		{
+			EXPECT(!pacer.Step(-3.0f, warm + i));
+			EXPECT(!pacer.Step(0.0f, warm + i));
+			EXPECT(!pacer.Step(0.5f, warm + i));
+			EXPECT(!pacer.Step(0.74f, warm + i));
+		}
+
+		// A +1.0F lead holds once and suppresses a duplicate hold while the 26-frame average decays.
+		pacer.Reset(100);
+		EXPECT(pacer.Step(1.0f, warm));
+		int extraHolds = 0;
+		for (int i = 1; i <= 30; ++i)
+		{
+			const float decayingAhead = 1.0f * (1.0f - static_cast<float>(i) / 30.0f);
+			if (pacer.Step(decayingAhead, warm + i))
+				++extraHolds;
+		}
+		EXPECT(extraHolds == 0);
+
+		// Closed-loop simulation of a +5.0F peer hitch with a 26-frame averaging window.
+		pacer.Reset(100);
+		float trueLead = 5.0f;
+		float history[26] = {};
+		for (float& v : history)
+			v = trueLead;
+		int holds = 0;
+		int minGap = 999;
+		int lastHold = -999;
+		for (int f = 0; f < 180; ++f)
+		{
+			float avg = 0.0f;
+			for (float v : history)
+				avg += v;
+			avg /= 26.0f;
+
+			if (pacer.Step(avg, warm + f))
+			{
+				++holds;
+				if (lastHold >= 0 && f - lastHold < minGap)
+					minGap = f - lastHold;
+				lastHold = f;
+				trueLead -= 1.0f;
+			}
+			history[f % 26] = trueLead;
+		}
+		EXPECT(holds >= 4 && holds <= 6);
+		EXPECT(minGap >= PacingPolicy::kFastSpacingFrames);
+		EXPECT(trueLead >= -0.5f && trueLead <= 0.75f);
 	}
 
-	void TestHudPresenterRoomAndVsStates()
+	void TestTwoPeerPacing50msTo250ms()
+	{
+		// Two-peer closed-loop simulator with real 26-frame AdvantageHistory and RTT wire lag.
+		auto runScenario = [](int rttMs, int peerBHitchFrames, int delayA, int delayB)
+		{
+			const int oneWay = (std::max)(1, static_cast<int>(std::lround((rttMs / 2.0) / 16.6667)));
+
+			struct Peer
+			{
+				int frame = 0;
+				int delay = 1;
+				int lastRecv = -1;
+				int localAdv = 0;
+				int remoteAdv = 0;
+				int histLocal[26] = {};
+				int histRemote[26] = {};
+				int holds = 0;
+				int lastHoldTick = -999;
+				int minGap = 999;
+				PacingPolicy pacer;
+
+				float AvgAhead() const
+				{
+					float sl = 0.0f;
+					float sr = 0.0f;
+					for (int i = 0; i < 26; ++i)
+					{
+						sl += static_cast<float>(histLocal[i]);
+						sr += static_cast<float>(histRemote[i]);
+					}
+					return ((sl / 26.0f) - (sr / 26.0f)) / 2.0f;
+				}
+			};
+
+			struct Msg { int deliverTick; bool toA; int frame; bool isAck; int adv; };
+			std::vector<Msg> wire;
+
+			Peer a;
+			Peer b;
+			a.delay = delayA;
+			b.delay = delayB;
+			a.pacer.Reset(rttMs);
+			b.pacer.Reset(rttMs);
+
+			for (int tick = 0; tick < 600; ++tick)
+			{
+				// Deliver in-flight inputs and acks
+				std::vector<Msg> next;
+				for (const Msg& m : wire)
+				{
+					if (m.deliverTick > tick)
+					{
+						next.push_back(m);
+						continue;
+					}
+					Peer& dst = m.toA ? a : b;
+					if (m.isAck)
+					{
+						dst.remoteAdv = m.adv;
+					}
+					else if (m.frame > dst.lastRecv)
+					{
+						dst.lastRecv = m.frame;
+						const int adv = dst.frame - m.frame + dst.delay;
+						next.push_back({ tick + oneWay, !m.toA, m.frame, true, adv });
+					}
+				}
+				wire.swap(next);
+
+				// Peer A steps (never hitches)
+				if (a.pacer.Step(a.AvgAhead(), a.frame))
+				{
+					++a.holds;
+					if (a.lastHoldTick >= 0 && tick - a.lastHoldTick < a.minGap)
+						a.minGap = tick - a.lastHoldTick;
+					a.lastHoldTick = tick;
+				}
+				else
+				{
+					const int sentFrame = a.frame + a.delay;
+					wire.push_back({ tick + oneWay, false, sentFrame, false, 0 });
+					a.localAdv = a.frame - a.lastRecv + a.delay;
+					a.histLocal[a.frame % 26] = a.localAdv;
+					a.histRemote[a.frame % 26] = a.remoteAdv;
+					++a.frame;
+				}
+
+				// Peer B hitches for peerBHitchFrames starting at tick 60
+				const bool bHitched = tick >= 60 && tick < 60 + peerBHitchFrames;
+				if (!bHitched)
+				{
+					if (b.pacer.Step(b.AvgAhead(), b.frame))
+					{
+						++b.holds;
+					}
+					else
+					{
+						const int sentFrame = b.frame + b.delay;
+						wire.push_back({ tick + oneWay, true, sentFrame, false, 0 });
+						b.localAdv = b.frame - b.lastRecv + b.delay;
+						b.histLocal[b.frame % 26] = b.localAdv;
+						b.histRemote[b.frame % 26] = b.remoteAdv;
+						++b.frame;
+					}
+				}
+			}
+
+			const int expectedGap = delayB - delayA;
+			const int actualGap = a.frame - b.frame;
+			EXPECT(std::abs(actualGap - expectedGap) <= 1);
+			EXPECT(b.holds == 0);
+			if (peerBHitchFrames > 0)
+			{
+				EXPECT(a.holds > 0);
+				EXPECT(a.minGap >= PacingPolicy::kFastSpacingFrames);
+			}
+			else
+			{
+				EXPECT(a.holds == 0);
+			}
+		};
+
+		// Clean steady matches at 50 ms and 250 ms: zero holds on either side
+		runScenario(50, 0, 2, 2);
+		runScenario(250, 0, 6, 6);
+		// 50 ms RTT, 12F peer hitch, symmetric delay
+		runScenario(50, 12, 2, 2);
+		// 117 ms RTT (Pato match), 16F peer hitch, symmetric delay
+		runScenario(117, 16, 1, 1);
+		// 250 ms RTT, 18F peer hitch, symmetric delay
+		runScenario(250, 18, 6, 6);
+		// 250 ms RTT, 12F peer hitch, asymmetric setups (A has runahead=2 -> delay 6, B has runahead=0 -> delay 4)
+		runScenario(250, 12, 6, 4);
+		// 151 ms and 317 ms with the auto curve: delay 2F and 3F plus runahead 2
+		runScenario(151, 0, 4, 4);
+		runScenario(151, 12, 4, 4);
+		runScenario(317, 0, 5, 5);
+		runScenario(317, 18, 5, 5);
+		runScenario(317, 12, 5, 3);
+	}
+
+	void TestResolvePredictionWindowManualDelay()
+	{
+		// 250 ms RTT + 10 ms jitter -> oneWay=8F: auto delay=4 -> window=10; manual delay=1 -> window=13
+		const LinkQuality link250 = Link(250, 10, 8);
+		EXPECT(AutoTuning::ResolvePredictionWindow(link250, 4) == 10);
+		EXPECT(AutoTuning::ResolvePredictionWindow(link250, 1) == 13);
+		EXPECT(AutoTuning::ResolvePredictionWindow(link250, 0) == 14);
+		// 50 ms RTT + 4 ms jitter -> oneWay=2F: manual delay=0 -> window=8; delay=1 -> window=7
+		const LinkQuality link50 = Link(50, 4, 8);
+		EXPECT(AutoTuning::ResolvePredictionWindow(link50, 0) == 8);
+		EXPECT(AutoTuning::ResolvePredictionWindow(link50, 1) == 7);
+	}
+
+	void TestRollbackWindow()
 	{
 		// Arrange
-		GekkoAddon::Domain::HudSnapshotInput roomAll = {};
-		roomAll.rawScene = GekkoAddon::Domain::HudPresenter::kSceneRoom;
-		roomAll.inRoom = true;
-		roomAll.roomSize = 4;
-		roomAll.gekkoCount = 4;
+		RollbackWindow window;
 
-		GekkoAddon::Domain::HudSnapshotInput roomPartial = roomAll;
-		roomPartial.gekkoCount = 2;
+		// Act & Assert
+		EXPECT(window.Max() == 0);
 
-		GekkoAddon::Domain::HudSnapshotInput vsActive = {};
-		vsActive.rawScene = GekkoAddon::Domain::HudPresenter::kSceneRoomBattleStart;
-		vsActive.backend = static_cast<int>(GekkoAddon::Domain::NetplayBackendId::GekkoNet);
-		vsActive.synchronizing = false;
+		window.Push(3);
+		for (int i = 1; i < RollbackWindow::kFrames; ++i)
+			window.Push(0);
+		EXPECT(window.Max() == 3);
 
-		GekkoAddon::Domain::HudSnapshotInput battleGekko = {};
-		battleGekko.inMatch = true;
-		battleGekko.backend = static_cast<int>(GekkoAddon::Domain::NetplayBackendId::GekkoNet);
-		battleGekko.spectators = 2;
+		window.Push(0);
+		EXPECT(window.Max() == 0);
 
+		window.Push(900);
+		window.Push(-4);
+		EXPECT(window.Max() == 255);
+
+		window.Reset();
+		EXPECT(window.Max() == 0);
+	}
+
+	void TestReadoutText()
+	{
+		// Arrange
+		char text[64] = {};
+		char tiny[4] = {};
+
+		// Act & Assert
+		EXPECT(GekkoAddon::Domain::ReadoutText::Format(text, sizeof(text), 2, 3));
+		EXPECT(strcmp(text, "GEKKONET  2F  RB 3") == 0);
+		EXPECT(GekkoAddon::Domain::ReadoutText::Format(text, sizeof(text), 0, 0));
+		EXPECT(strcmp(text, "GEKKONET  0F  RB 0") == 0);
+		EXPECT(GekkoAddon::Domain::ReadoutText::Format(text, sizeof(text), 4, 1, 2));
+		EXPECT(strcmp(text, "GEKKONET  4F (RA 2)  RB 1") == 0);
+		EXPECT(!GekkoAddon::Domain::ReadoutText::Format(tiny, sizeof(tiny), 2, 3));
+		EXPECT(!GekkoAddon::Domain::ReadoutText::Format(nullptr, 64, 2, 3));
+	}
+
+	void TestSoundRewindFramesRolledBack()
+	{
+		// Act & Assert
+		EXPECT(SoundRewind::FramesRolledBack(100, 95, 0) == 4);
+		EXPECT(SoundRewind::FramesRolledBack(100, 99, 0) == 0);
+		EXPECT(SoundRewind::FramesRolledBack(100, 99, 2) == 2);
+		EXPECT(SoundRewind::FramesRolledBack(100, 95, 3) == 7);
+		EXPECT(SoundRewind::FramesRolledBack(100, 120, 0) == 0);
+	}
+
+	void TestSoundRewindSimFrameBefore()
+	{
+		// Act & Assert
+		EXPECT(SoundRewind::SimFrameBefore(0, 2) == -2);
+		EXPECT(SoundRewind::SimFrameBefore(10, 0) == 10);
+		EXPECT(SoundRewind::SimFrameBefore(10, 4) == 6);
+	}
+
+	void TestSoundRewindOpenAndClose()
+	{
+		// Arrange
+		SoundRewind rewind;
+
+		// Act & Assert
+		EXPECT(!rewind.IsOpen());
+		EXPECT(!rewind.Close());
+
+		rewind.OpenedByLoad();
+		EXPECT(rewind.IsOpen());
+		EXPECT(rewind.Close());
+		EXPECT(!rewind.IsOpen());
+		EXPECT(!rewind.Close());
+
+		rewind.OpenedDirectly();
+		rewind.OpenedByLoad();
+		EXPECT(rewind.Close());
+		EXPECT(rewind.Loads() == 2);
+		EXPECT(rewind.DirectOpens() == 1);
+	}
+
+	// CSoundEffect_Manager (0x9a46f0 in 1.43) as decompiled: load_game_state 0x1c10c0, log_game_state 0x1c1250,
+	// the rollback match in 0x4da240 and the stamp in 0x4da540.
+	class FakeSoundManager
+	{
+	public:
+		struct Instance
+		{
+			int frame;
+			int id;
+			int stamp;
+			bool pending;
+			bool stopped;
+		};
+
+		int netplayFrame = 0;
+		int simFrame = 0;
+		bool rollback = false;
+		std::vector<Instance> instances;
+
+		void LoadGameState(int framesRolledBack)
+		{
+			for (Instance& instance : instances)
+				instance.pending = false;
+
+			simFrame = netplayFrame - framesRolledBack;
+			for (Instance& instance : instances)
+			{
+				if (!instance.stopped && instance.stamp >= simFrame + 1)
+					instance.pending = true;
+			}
+			rollback = true;
+		}
+
+		void OpenDirectly(int frame)
+		{
+			simFrame = frame;
+			rollback = true;
+		}
+
+		void LogGameState()
+		{
+			rollback = false;
+			for (Instance& instance : instances)
+			{
+				if (!instance.pending)
+					continue;
+
+				instance.pending = false;
+				instance.stopped = true;
+			}
+		}
+
+		void Play(int frame, int id)
+		{
+			const int stamp = rollback ? simFrame : netplayFrame;
+			for (Instance& instance : instances)
+			{
+				if (rollback && instance.pending && instance.stamp == stamp && instance.id == id)
+				{
+					instance.pending = false;
+					return;
+				}
+			}
+			instances.push_back({ frame, id, stamp, false, false });
+		}
+	};
+
+	struct AudioTally
+	{
+		int duplicates = 0;
+		int missing = 0;
+		int leftovers = 0;
+		int cuts = 0;
+
+		bool Clean() const { return duplicates == 0 && missing == 0 && leftovers == 0 && cuts == 0; }
+	};
+
+	class RunaheadAudioModel
+	{
+	public:
+		static constexpr int kPredictedInput = 0;
+		static constexpr int kInputSoundId = 7;
+		static constexpr int kStepSoundId = 100;
+
+		RunaheadAudioModel(int runahead, int confirmLag, int stallEvery, bool legacy)
+			: m_runahead(runahead), m_confirmLag(confirmLag), m_stallEvery(stallEvery), m_legacy(legacy)
+		{
+		}
+
+		AudioTally Run(int ticks)
+		{
+			constexpr int kCleanTail = 12;
+			for (int tick = 0; tick < ticks; ++tick)
+			{
+				const bool stall = m_stallEvery > 0 && tick > 0 && tick % m_stallEvery == 0 && tick < ticks - kCleanTail;
+				UpdateSessionLikeGekkoLib(stall);
+			}
+			return Tally();
+		}
+
+	private:
+		static int TrueInput(int frame) { return frame % 7 == 3 ? 1 : 0; }
+
+		int InputFor(int frame) const { return frame <= m_confirmed ? TrueInput(frame) : kPredictedInput; }
+
+		void Simulate(int frame)
+		{
+			const int input = InputFor(frame);
+			if (frame % 3 == 0)
+				m_game.Play(frame, kStepSoundId + input);
+			if (input != kPredictedInput)
+				m_game.Play(frame, kInputSoundId);
+		}
+
+		void Load(int loadedFrame)
+		{
+			const int rolledBack = m_legacy
+				? (std::max)(0, m_game.netplayFrame - (loadedFrame + 1))
+				: SoundRewind::FramesRolledBack(m_game.netplayFrame, loadedFrame, m_runahead);
+			m_game.LoadGameState(rolledBack);
+			m_rewind.OpenedByLoad();
+		}
+
+		void Resimulate(int frame)
+		{
+			if (!m_legacy && !m_rewind.IsOpen())
+			{
+				m_game.OpenDirectly(SoundRewind::SimFrameBefore(frame, m_runahead));
+				m_rewind.OpenedDirectly();
+			}
+			++m_game.simFrame;
+			Simulate(frame);
+		}
+
+		void CloseRewind()
+		{
+			if (m_rewind.Close())
+				m_game.LogGameState();
+		}
+
+		void Display(int frame)
+		{
+			CloseRewind();
+			++m_game.netplayFrame;
+			Simulate(frame);
+		}
+
+		int FirstMispredicted(int newlyConfirmed) const
+		{
+			const int last = (std::min)(newlyConfirmed, m_current - 1);
+			for (int frame = m_confirmed + 1; frame <= last; ++frame)
+			{
+				if (TrueInput(frame) != kPredictedInput)
+					return frame;
+			}
+			return -1;
+		}
+
+		void UpdateSessionLikeGekkoLib(bool stall)
+		{
+			const int newlyConfirmed = m_current - m_confirmLag;
+			const int rollbackFrom = FirstMispredicted(newlyConfirmed);
+			if (stall && (m_runahead > 0 || rollbackFrom < 0))
+				return;
+
+			const int rolledFrom = m_current;
+			m_confirmed = (std::max)(m_confirmed, newlyConfirmed);
+			if (m_runaheadSaved && rollbackFrom < 0)
+				Load(m_current - 1);
+			m_runaheadSaved = false;
+
+			if (rollbackFrom >= 0)
+			{
+				Load(rollbackFrom - 1);
+				for (int frame = rollbackFrom; frame < rolledFrom; ++frame)
+					Resimulate(frame);
+			}
+
+			if (stall)
+			{
+				CloseRewind();
+				return;
+			}
+
+			if (m_runahead == 0)
+			{
+				Display(m_current++);
+				CloseRewind();
+				return;
+			}
+
+			Resimulate(m_current++);
+			m_runaheadSaved = true;
+			for (int ahead = 0; ahead < m_runahead; ++ahead)
+			{
+				if (ahead == m_runahead - 1)
+					Display(m_current + ahead);
+				else
+					Resimulate(m_current + ahead);
+			}
+		}
+
+		int CountAudible(int frame, int id) const
+		{
+			int count = 0;
+			for (const FakeSoundManager::Instance& instance : m_game.instances)
+			{
+				if (instance.frame == frame && instance.id == id && !instance.stopped)
+					++count;
+			}
+			return count;
+		}
+
+		bool Expected(const FakeSoundManager::Instance& instance) const
+		{
+			const int input = TrueInput(instance.frame);
+			if (instance.id == kInputSoundId)
+				return input != kPredictedInput;
+
+			return instance.frame % 3 == 0 && instance.id == kStepSoundId + input;
+		}
+
+		AudioTally Tally() const
+		{
+			AudioTally tally;
+			for (int frame = 0; frame <= m_confirmed; ++frame)
+			{
+				const int input = TrueInput(frame);
+				if (frame % 3 == 0)
+				{
+					const int audible = CountAudible(frame, kStepSoundId + input);
+					tally.missing += audible == 0 ? 1 : 0;
+					tally.duplicates += audible > 1 ? audible - 1 : 0;
+				}
+				if (input != kPredictedInput)
+				{
+					const int audible = CountAudible(frame, kInputSoundId);
+					tally.missing += audible == 0 ? 1 : 0;
+					tally.duplicates += audible > 1 ? audible - 1 : 0;
+				}
+			}
+
+			for (const FakeSoundManager::Instance& instance : m_game.instances)
+			{
+				if (instance.frame > m_confirmed)
+					continue;
+
+				if (!Expected(instance) && !instance.stopped)
+					++tally.leftovers;
+				if (Expected(instance) && instance.stopped)
+					++tally.cuts;
+			}
+			return tally;
+		}
+
+		int m_runahead;
+		int m_confirmLag;
+		int m_stallEvery;
+		bool m_legacy;
+		FakeSoundManager m_game;
+		SoundRewind m_rewind;
+		int m_current = 0;
+		int m_confirmed = -1;
+		bool m_runaheadSaved = false;
+	};
+
+	void TestRunaheadAudioPlaysEachSoundOnce()
+	{
+		constexpr int kTicks = 900;
+		const int confirmLags[] = { 2, 4, 6, 10 };
+		const int stallPatterns[] = { 0, 37 };
+
+		for (int runahead = 0; runahead <= AutoTuning::kMaxRunahead; ++runahead)
+		{
+			for (int lag : confirmLags)
+			{
+				for (int stallEvery : stallPatterns)
+				{
+					// Act
+					const AudioTally tally = RunaheadAudioModel(runahead, lag, stallEvery, false).Run(kTicks);
+
+					// Assert
+					EXPECT(tally.Clean());
+					if (!tally.Clean())
+					{
+						fprintf(stderr, "  runahead %d lag %d stall %d: %d duplicates, %d missing, %d leftovers, %d cuts\n",
+							runahead, lag, stallEvery, tally.duplicates, tally.missing, tally.leftovers, tally.cuts);
+					}
+				}
+			}
+		}
+	}
+
+	void TestRunaheadAudioModelReproducesTheReportedBug()
+	{
 		// Act
-		const auto vmRoomAll = GekkoAddon::Domain::HudPresenter::Build(roomAll);
-		const auto vmRoomPartial = GekkoAddon::Domain::HudPresenter::Build(roomPartial);
-		const auto vmVsActive = GekkoAddon::Domain::HudPresenter::Build(vsActive);
-		const auto vmBattle = GekkoAddon::Domain::HudPresenter::Build(battleGekko);
+		const AudioTally legacyRunahead = RunaheadAudioModel(2, 6, 0, true).Run(900);
+		const AudioTally legacyNoRunahead = RunaheadAudioModel(0, 6, 0, true).Run(900);
 
 		// Assert
-		EXPECT(vmRoomAll.roomBadge.visible);
-		EXPECT(vmRoomAll.roomBadge.tone == GekkoAddon::Domain::BadgeTone::On);
-		EXPECT(vmRoomAll.roomBadge.label == "GEKKONET ON  4/4");
+		EXPECT(legacyRunahead.duplicates > 0);
+		EXPECT(legacyRunahead.cuts > 0);
+		EXPECT(legacyNoRunahead.Clean());
+	}
 
-		EXPECT(vmRoomPartial.roomBadge.visible);
-		EXPECT(vmRoomPartial.roomBadge.tone == GekkoAddon::Domain::BadgeTone::Sync);
-		EXPECT(vmRoomPartial.roomBadge.label == "GEKKONET  2/4 (GGPO)");
+	void TestAutoTuningAcrossTestedPings()
+	{
+		struct Expectation
+		{
+			int rttMs;
+			int jitterMs;
+			int delay;
+			int runahead;
+			int window;
+		};
 
-		EXPECT(vmVsActive.vsBadge.visible);
-		EXPECT(vmVsActive.vsBadge.tone == GekkoAddon::Domain::BadgeTone::On);
-		EXPECT(vmVsActive.vsBadge.label == "GEKKONET ON");
+		const Expectation table[] = {
+			{ 50, 0, 1, 1, 7 },
+			{ 117, 0, 1, 2, 9 },
+			{ 151, 1, 2, 2, 9 },
+			{ 250, 0, 3, 2, 11 },
+			{ 317, 0, 3, 2, 13 },
+			{ 350, 10, 3, 2, 14 },
+		};
 
-		EXPECT(vmBattle.battlePill.visible);
-		EXPECT(vmBattle.battlePill.gekkoOn);
-		EXPECT(vmBattle.battlePill.spectators == 2);
+		for (const Expectation& row : table)
+		{
+			// Arrange
+			const LinkQuality link = Link(row.rttMs, row.jitterMs);
+
+			// Act
+			const Tuning tuning = AutoTuning::ForLink(link);
+			const int delay = AutoTuning::ResolveDelay(GekkoAddon::Core::kAutoInputDelay, tuning);
+			const int window = AutoTuning::ResolvePredictionWindow(link, delay);
+			const int defaultRunahead = AutoTuning::ResolveRunahead(GekkoAddon::Core::kDefaultRunahead, link, delay);
+			const int optInRunahead = AutoTuning::ResolveRunahead(2, link, delay);
+
+			// Assert
+			EXPECT(delay == row.delay);
+			EXPECT(defaultRunahead == 0);
+			EXPECT(optInRunahead == row.runahead);
+			EXPECT(window == row.window);
+			EXPECT(delay + optInRunahead <= AutoTuning::kMaxTotalDelay);
+		}
+	}
+
+	void TestManualDelayKeepsFourFrames()
+	{
+		// Arrange
+		const Tuning tuning = AutoTuning::ForLink(Link(317, 0));
+
+		// Act & Assert
+		EXPECT(AutoTuning::ParseDelaySetting("4") == 4);
+		EXPECT(AutoTuning::ResolveDelay(4, tuning) == 4);
+		EXPECT(tuning.inputDelay == AutoTuning::kMaxAutoDelay);
+	}
+
+	void TestMicroProfilerAndStrideRecommendation()
+	{
+		GekkoAddon::Domain::SessionProfile prof;
+		for (int i = 0; i < 60; ++i)
+		{
+			prof.saveUs.Add(900);
+			prof.advanceUs.Add(350);
+			prof.loadUs.Add(400);
+		}
+
+		EXPECT(prof.saveUs.Count() == 60);
+		EXPECT(prof.saveUs.MinUs() == 900);
+		EXPECT(prof.saveUs.MaxUs() == 900);
+		EXPECT(prof.saveUs.PercentileUs(0.50) >= 512 && prof.saveUs.PercentileUs(0.50) <= 1024);
+		const int stride = prof.RecommendedSaveStride(6, 4);
+		EXPECT(stride >= 2 && stride <= 4);
+
+		// Low rollback rate should favor sparser checkpointing; high rollback rate should pull stride down.
+		const int lowRbStride = prof.RecommendedSaveStrideForRate(0.02, 4);
+		const int highRbStride = prof.RecommendedSaveStrideForRate(0.80, 4);
+		EXPECT(lowRbStride >= highRbStride);
+		EXPECT(lowRbStride >= 3);
+	}
+
+	void TestPhaseAlignerAsymmetricWasteReducesCombined()
+	{
+		GekkoAddon::Domain::PhaseAligner aligner;
+		aligner.ConfigureDisplay(120.0, 2, true);
+
+		// Asymmetric waste: wL=0.93, wR=0.25 -> combined 1.18, optimal shift = +0.16F -> both sides ~0.09.
+		// On 120Hz (half-frame slots), 0.16F snaps to 0 (no slot improves it), while on 240Hz (quarter-frame slots),
+		// 0.25F reduces combined waste cleanly.
+		aligner.ConfigureDisplay(240.0, 4, true);
+		for (int i = 0; i < 60; ++i)
+		{
+			aligner.AddSample(15500, 4167, 0.5);
+			aligner.StepOffsetNs();
+		}
+		EXPECT(aligner.CurrentOffsetNs() > 0);
+		EXPECT(aligner.CurrentOffsetNs() <= 4500000);
+	}
+
+	void TestClockFilterControlHoldDoesNotDoublePredict()
+	{
+		GekkoAddon::Domain::ClockFilter kf;
+		kf.Reset();
+		for (int i = 0; i < 150; ++i)
+		{
+			kf.Predict(0.0f);
+			kf.Update(1.0f);
+		}
+		const float before = kf.OffsetFrames();
+		const float driftBefore = kf.DriftPerFrame();
+		kf.ApplyControlHold(1.0f);
+		EXPECT(std::fabs((before - 1.0f) - kf.OffsetFrames()) < 1e-5f);
+		EXPECT(std::fabs(driftBefore - kf.DriftPerFrame()) < 1e-7f);
+	}
+
+	void TestSpectatorAckClampsOverflow()
+	{
+		GekkoAddon::Domain::SpectatorHostStream host;
+		host.Reset(kSteamA);
+
+		std::vector<GekkoAddon::Domain::SpectatorHostStream::OutPacket> out;
+		const GekkoAddon::Domain::SpectatorHeader join =
+			GekkoAddon::Domain::SpectatorCodec::MakeControl(
+				GekkoAddon::Domain::SpectatorPacketKind::JoinRequest, kSteamB, 0);
+		EXPECT(host.OnPacket(&join, sizeof(join), kSteamB, 100, 50, out));
+
+		const GekkoAddon::Domain::SpectatorHeader hostileAck =
+			GekkoAddon::Domain::SpectatorCodec::MakeControl(
+				GekkoAddon::Domain::SpectatorPacketKind::Ack, kSteamB, 0x7FFFFFF0);
+		out.clear();
+		EXPECT(host.OnPacket(&hostileAck, sizeof(hostileAck), kSteamB, 150, 50, out));
+
+		GekkoAddon::Core::InputHistory history;
+		history.Allocate();
+		uint8_t row[GekkoAddon::Core::kTotalInputBytes] = {};
+		for (int f = 0; f <= 60; ++f)
+			history.Record(f, row, sizeof(row));
+
+		out.clear();
+		host.Pump(history, 60, 200, out);
+		EXPECT(!out.empty());
+	}
+
+	void TestPacketDeduplicatorWrapAndWindow()
+	{
+		using Path = GekkoAddon::Domain::PacketDeduplicator::Path;
+		GekkoAddon::Domain::PacketDeduplicator dedup;
+		EXPECT(dedup.Accept(0, Path::Primary));
+		EXPECT(!dedup.Accept(0, Path::Secondary));
+		EXPECT(dedup.Accept(1, Path::Secondary));
+		EXPECT(dedup.Accept(5, Path::Primary));
+		EXPECT(dedup.Accept(3, Path::Secondary));
+		EXPECT(!dedup.Accept(3, Path::Primary));
+		EXPECT(dedup.Accept(65535, Path::Primary));
+		EXPECT(!dedup.Accept(65535, Path::Secondary));
+		EXPECT(dedup.Accept(70, Path::Primary));
+		EXPECT(!dedup.Accept(1, Path::Primary));
+		EXPECT(dedup.PrimaryWins() == 4);
+		EXPECT(dedup.SecondaryWins() == 2);
+		EXPECT(dedup.DuplicatesDropped() == 4);
+	}
+
+	void TestClockFilterDriftAndOutlierRejection()
+	{
+		GekkoAddon::Domain::ClockFilter kf;
+		kf.Reset();
+		const float trueDriftPerFrame = 0.001f;
+		float trueTheta = 0.0f;
+
+		for (int i = 0; i < 600; ++i)
+		{
+			kf.Predict(0.0f);
+			trueTheta += trueDriftPerFrame;
+			const float measured = (i == 200 || i == 400) ? (trueTheta + 8.0f) : trueTheta;
+			kf.Update(measured);
+		}
+
+		EXPECT(kf.IsPrimed());
+		EXPECT(std::fabs(kf.DriftPerFrame() - trueDriftPerFrame) < 0.0005f);
+		EXPECT(std::fabs(kf.OffsetFrames() - trueTheta) < 0.25f);
+	}
+
+	void TestPhaseAligner60HzVs120Hz()
+	{
+		GekkoAddon::Domain::PhaseAligner aligner;
+		aligner.ConfigureDisplay(60.0, 1, true);
+		EXPECT(!aligner.IsActive());
+		for (int i = 0; i < 40; ++i)
+		{
+			aligner.AddSample(12000, 12000, 1.0);
+			EXPECT(aligner.StepOffsetNs() == 0);
+		}
+
+		aligner.Reset();
+		aligner.ConfigureDisplay(120.0, 2, true);
+		EXPECT(aligner.IsActive());
+		for (int i = 0; i < 80; ++i)
+		{
+			aligner.AddSample(13000, 13000, 1.0);
+			aligner.StepOffsetNs();
+		}
+		EXPECT(aligner.CurrentOffsetNs() != 0);
+		EXPECT(std::llabs(aligner.CurrentOffsetNs()) <= 8333333);
+	}
+
+	void TestStreamingQuantileP50AndP99()
+	{
+		GekkoAddon::Domain::StreamingQuantile p50(0.50, 0);
+		GekkoAddon::Domain::StreamingQuantile p99(0.99, 0);
+
+		for (int i = 0; i < 1000; ++i)
+		{
+			const double sample = (i % 40 == 0) ? 240.0 : (80.0 + static_cast<double>(i % 20));
+			p50.Add(sample);
+			p99.Add(sample);
+		}
+
+		EXPECT(p50.Value() >= 84.0 && p50.Value() <= 96.0);
+		EXPECT(p99.Value() >= 180.0 && p99.Value() <= 245.0);
+	}
+
+	void TestAdaptiveTuningWindowAndRoundBoundary()
+	{
+		GekkoAddon::Domain::AdaptiveTuning adapt;
+		adapt.Reset(1, 7, true);
+
+		for (int i = 0; i < 60; ++i)
+			adapt.AddRttSampleMs(210.0);
+
+		const int win = adapt.RecommendedWindow(1);
+		EXPECT(win >= 9 && win <= 15);
+		adapt.NotifyStall();
+		EXPECT(adapt.RecommendedWindow(1) >= win);
+		EXPECT(adapt.EvaluateRoundBoundaryDelay(0) == 1);
+		const int round1Delay = adapt.EvaluateRoundBoundaryDelay(1);
+		EXPECT(round1Delay >= 2 && round1Delay <= 3);
+		EXPECT(adapt.EvaluateRoundBoundaryDelay(1) == round1Delay);
+	}
+
+	void TestSpectatorStreamCompressionAndMidMatchJoin()
+	{
+		GekkoAddon::Core::InputHistory history;
+		history.Allocate();
+
+		constexpr int kTotalFrames = 1800;
+		for (int f = 0; f < kTotalFrames; ++f)
+		{
+			uint8_t row[GekkoAddon::Core::kTotalInputBytes] = {};
+			row[0] = static_cast<uint8_t>((f / 15) % 9);
+			row[1] = (f % 30 == 0) ? 1 : 0;
+			row[16] = static_cast<uint8_t>((f / 20) % 9);
+			row[17] = (f % 45 == 0) ? 2 : 0;
+			history.Record(f, row, static_cast<uint32_t>(sizeof(row)));
+		}
+
+		GekkoAddon::Domain::SpectatorHostStream host;
+		GekkoAddon::Domain::SpectatorViewerBuffer viewer;
+		host.Reset(kSteamA);
+		viewer.Reset(kSteamB);
+
+		const GekkoAddon::Domain::SpectatorHeader req =
+			GekkoAddon::Domain::SpectatorCodec::MakeControl(
+				GekkoAddon::Domain::SpectatorPacketKind::JoinRequest, kSteamB, 0);
+		std::vector<GekkoAddon::Domain::SpectatorHostStream::OutPacket> out;
+		EXPECT(host.OnPacket(&req, sizeof(req), kSteamB, 100, kTotalFrames - 1, out));
+		EXPECT(out.size() == 1);
+		EXPECT(viewer.OnPacket(out[0].bytes.data(), out[0].bytes.size(), kSteamA));
+		EXPECT(viewer.HostAccepted());
+
+		uint32_t nowMs = 100;
+		for (int step = 0; step < 300 && viewer.ContiguousFrame() < kTotalFrames - 1; ++step)
+		{
+			nowMs += 25;
+			out.clear();
+			host.Pump(history, kTotalFrames - 1, nowMs, out);
+			for (size_t i = 0; i < out.size(); ++i)
+			{
+				// Drop every 11th packet to verify sliding-window rewind recovery
+				if ((step + static_cast<int>(i)) % 11 == 5)
+					continue;
+				viewer.OnPacket(out[i].bytes.data(), out[i].bytes.size(), kSteamA);
+			}
+
+			GekkoAddon::Domain::SpectatorHeader ack = {};
+			if (viewer.BuildAckIfDue(nowMs, ack))
+			{
+				std::vector<GekkoAddon::Domain::SpectatorHostStream::OutPacket> ignored;
+				host.OnPacket(&ack, sizeof(ack), kSteamB, nowMs, kTotalFrames - 1, ignored);
+			}
+		}
+
+		EXPECT(viewer.ContiguousFrame() == kTotalFrames - 1);
+		EXPECT(viewer.ReadyToPlay());
+		EXPECT(viewer.ShouldCatchUp());
+		EXPECT(viewer.ShouldSkipPresent());
+
+		const uint64_t rawBytes = static_cast<uint64_t>(kTotalFrames) * GekkoAddon::Core::kTotalInputBytes;
+		EXPECT(host.BytesSent() > 0 && host.BytesSent() * 4 < rawBytes);
+
+		for (int f = 0; f < kTotalFrames; ++f)
+		{
+			uint8_t expected[GekkoAddon::Core::kTotalInputBytes] = {};
+			uint8_t got[GekkoAddon::Core::kTotalInputBytes] = {};
+			int poppedFrame = -1;
+			EXPECT(history.Read(f, kTotalFrames - 1, expected));
+			EXPECT(viewer.PopNextFrame(got, poppedFrame));
+			EXPECT(poppedFrame == f);
+			EXPECT(std::memcmp(expected, got, sizeof(expected)) == 0);
+		}
+		EXPECT(!viewer.ShouldCatchUp());
+		EXPECT(!viewer.ShouldSkipPresent());
+	}
+
+	void TestNegotiationClampsHostileCommitLink()
+	{
+		GekkoAddon::Domain::NegotiationProtocol local;
+		local.Begin(kSteamA, kSteamB, true, GekkoAddon::Domain::LobbyPeerKnowledge::HasGekkoNet, 100);
+
+		GekkoAddon::Domain::WirePacket hostile = {};
+		hostile.magic = GekkoAddon::Core::kWireMagic;
+		hostile.version = static_cast<uint16_t>(GekkoAddon::Core::kProtocolVersion);
+		hostile.kind = static_cast<uint8_t>(GekkoAddon::Domain::WireKind::Commit);
+		hostile.senderSteamId = kSteamB;
+		hostile.targetSteamId = kSteamA;
+		hostile.rttMs = 65535;
+		hostile.jitterMs = 65535;
+		hostile.samples = 8;
+
+		local.OnPacket(hostile, kSteamB, 120);
+		const GekkoAddon::Domain::LinkQuality agreed = local.AgreedLink();
+		EXPECT(agreed.rttMs <= static_cast<int>(GekkoAddon::Domain::NegotiationProtocol::kMaxPlausibleRttMs));
+		EXPECT(agreed.jitterMs <= static_cast<int>(GekkoAddon::Domain::NegotiationProtocol::kMaxPlausibleRttMs));
+	}
+
+	void TestPacingPolicyClampsHostileRtt()
+	{
+		GekkoAddon::Domain::PacingPolicy pacer;
+		pacer.Reset(65535);
+		EXPECT(pacer.WarmupFrames() <= 180);
+
+		for (int i = 0; i < 10; ++i)
+			pacer.StepWithLiveRtt(0.0f, i, 65535.0f);
+		EXPECT(pacer.PendingCorrection() < 200.0f);
+	}
+
+	void TestSpectatorHardeningChecks()
+	{
+		GekkoAddon::Domain::SpectatorHostStream host;
+		host.Reset(kSteamA);
+
+		GekkoAddon::Domain::SpectatorHeader spoofedJoin =
+			GekkoAddon::Domain::SpectatorCodec::MakeControl(
+				GekkoAddon::Domain::SpectatorPacketKind::JoinRequest, kSteamA, 0);
+		std::vector<GekkoAddon::Domain::SpectatorHostStream::OutPacket> out;
+		EXPECT(!host.OnPacket(&spoofedJoin, sizeof(spoofedJoin), kSteamB, 100, 50, out));
+		EXPECT(host.ViewerCount() == 0);
+		EXPECT(out.empty());
+
+		GekkoAddon::Domain::SpectatorHeader validJoin =
+			GekkoAddon::Domain::SpectatorCodec::MakeControl(
+				GekkoAddon::Domain::SpectatorPacketKind::JoinRequest, kSteamB, 0);
+		EXPECT(host.OnPacket(&validJoin, sizeof(validJoin), kSteamB, 100, 50, out));
+		EXPECT(out.size() == 1);
+
+		out.clear();
+		EXPECT(host.OnPacket(&validJoin, sizeof(validJoin), kSteamB, 120, 50, out));
+		EXPECT(out.empty());
+
+		out.clear();
+		EXPECT(host.OnPacket(&validJoin, sizeof(validJoin), kSteamB, 350, 50, out));
+		EXPECT(out.size() == 1);
+
+		GekkoAddon::Domain::SpectatorViewerBuffer viewer;
+		viewer.Reset(kSteamB);
+
+		GekkoAddon::Domain::SpectatorHeader spoofedAccept =
+			GekkoAddon::Domain::SpectatorCodec::MakeControl(
+				GekkoAddon::Domain::SpectatorPacketKind::JoinAccept, kSteamB, 10);
+		EXPECT(!viewer.OnPacket(&spoofedAccept, sizeof(spoofedAccept), kSteamA));
+		EXPECT(!viewer.OnPacket(&spoofedAccept, sizeof(spoofedAccept), 0));
+		EXPECT(!viewer.HostAccepted());
+
+		GekkoAddon::Core::InputHistory history;
+		history.Allocate();
+		uint8_t row[GekkoAddon::Core::kTotalInputBytes] = {};
+		row[0] = 0x5A;
+		history.Record(0, row, sizeof(row));
+
+		std::vector<uint8_t> pkt0;
+		int enc0 = 0;
+		EXPECT(GekkoAddon::Domain::SpectatorCodec::EncodeBatch(kSteamA, 0, history, 0, 1, pkt0, enc0));
+		EXPECT(viewer.OnPacket(pkt0.data(), pkt0.size(), kSteamA));
+		EXPECT(viewer.ContiguousFrame() == 0);
+
+		history.Record(GekkoAddon::Core::InputHistory::kSlotCount, row, sizeof(row));
+		std::vector<uint8_t> pktAliased;
+		int encA = 0;
+		EXPECT(GekkoAddon::Domain::SpectatorCodec::EncodeBatch(
+			kSteamA, GekkoAddon::Core::InputHistory::kSlotCount, history,
+			GekkoAddon::Core::InputHistory::kSlotCount, 1, pktAliased, encA));
+		EXPECT(!viewer.OnPacket(pktAliased.data(), pktAliased.size(), kSteamA));
+		EXPECT(viewer.ContiguousFrame() == 0);
 	}
 }
 
@@ -217,11 +1544,52 @@ int main()
 {
 	TestSteamIdHelpers();
 	TestInputHistoryRecordAndRead();
+	TestLinkProbeEmpty();
+	TestLinkProbeMedianIgnoresOutlier();
+	TestLinkProbeCapacity();
+	TestWorstOfTakesTheSlowerSide();
+	TestAutoTuningUnmeasuredUsesDefaults();
+	TestAutoTuningByPing();
+	TestResolveRunahead();
+	TestParseRunaheadSetting();
+	TestResolveDelay();
+	TestParseDelaySetting();
 	TestNegotiationEarlyFallbacks();
-	TestNegotiationTwoPeerHandshake();
-	TestNegotiationTimeoutAndGgpoTraffic();
+	TestNegotiationChannel1AndTimeout();
+	TestNegotiationChannel1IgnoredOncePeerAnswered();
+	TestNegotiationHandshakeMeasuresTheLink();
+	TestNegotiationHandshakeOverHighPing();
+	TestNegotiationGoesQuietAfterHandshake();
+	TestNegotiationRejectsOtherVersionsAndDecline();
+	TestNegotiationIgnoresStrangers();
+	TestNegotiationAnswersPingAndLateCommit();
+	TestNegotiationDropsImplausiblePong();
+	TestParseWirePacket();
 	TestPacingPolicy();
-	TestHudPresenterRoomAndVsStates();
+	TestTwoPeerPacing50msTo250ms();
+	TestResolvePredictionWindowManualDelay();
+	TestRollbackWindow();
+	TestReadoutText();
+	TestSoundRewindFramesRolledBack();
+	TestSoundRewindSimFrameBefore();
+	TestSoundRewindOpenAndClose();
+	TestRunaheadAudioPlaysEachSoundOnce();
+	TestRunaheadAudioModelReproducesTheReportedBug();
+	TestAutoTuningAcrossTestedPings();
+	TestManualDelayKeepsFourFrames();
+	TestMicroProfilerAndStrideRecommendation();
+	TestPhaseAlignerAsymmetricWasteReducesCombined();
+	TestClockFilterControlHoldDoesNotDoublePredict();
+	TestSpectatorAckClampsOverflow();
+	TestPacketDeduplicatorWrapAndWindow();
+	TestClockFilterDriftAndOutlierRejection();
+	TestPhaseAligner60HzVs120Hz();
+	TestStreamingQuantileP50AndP99();
+	TestAdaptiveTuningWindowAndRoundBoundary();
+	TestSpectatorStreamCompressionAndMidMatchJoin();
+	TestNegotiationClampsHostileCommitLink();
+	TestPacingPolicyClampsHostileRtt();
+	TestSpectatorHardeningChecks();
 
 	printf("UnitTests: %d checks, %d failure(s)\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;

@@ -40,22 +40,21 @@ GekkoGameEvent* Gekko::GameEventBuffer::GetEvent(bool advance)
     auto& buff = advance ? _buffer_advance : _buffer_others;
     u16& idx = advance ? _index_advance : _index_others;
 
-    idx++;
+    if (idx < UINT16_MAX) {
+        idx++;
+    }
 
     if (buff.size() < idx) {
         buff.push_back(std::make_unique<GekkoGameEvent>());
 
         if (advance) {
             buff.back()->data.adv.input_len = _input_size;
-            // add more input space when needed
             if (_input_memory_buffer.size() < idx) {
                 _input_memory_buffer.push_back(std::make_unique<u8[]>(_input_size));
             }
             buff.back()->data.adv.inputs = _input_memory_buffer.back().get();
         }
     }
-
-    assert(idx != 0);
 
     return buff[idx - 1].get();
 }
@@ -67,13 +66,13 @@ Gekko::SessionEventBuffer::SessionEventBuffer()
 
 GekkoSessionEvent* Gekko::SessionEventBuffer::GetEvent()
 {
-    _index++;
-
-    if(_buffer.size() < _index) {
-        _buffer.push_back(std::make_unique<GekkoSessionEvent>());
+    if (_index < UINT16_MAX) {
+        _index++;
     }
 
-    assert(_index != 0);
+    if (_buffer.size() < _index) {
+        _buffer.push_back(std::make_unique<GekkoSessionEvent>());
+    }
 
     return _buffer[_index - 1].get();
 }
@@ -262,7 +261,8 @@ void Gekko::GameEventSystem::AddStateLoadEvent(Frame frame, u8* state, u32 state
 
 void Gekko::GameEventSystem::AddRunaheadSaveEvent(SyncSystem& sync, StateStorage& storage)
 {
-    AddStateSaveEvent(sync.GetCurrentFrame(), storage.GetRunaheadState());
+    // Labelled like every other save, by the frame just advanced, so a load's frame means the same for both.
+    AddStateSaveEvent(sync.GetCurrentFrame() - 1, storage.GetRunaheadState());
 }
 
 void Gekko::GameEventSystem::AddRunaheadLoadEvent(StateStorage& storage)

@@ -241,6 +241,20 @@ bool Gekko::InputBuffer::HandleInputPrediction(Frame frame)
 	}
 }
 
+bool Gekko::InputBuffer::CanAdvance(Frame frame)
+{
+	if (_last_received_input >= frame) {
+		return _inputs[frame % _buff_size]->frame == frame &&
+			_inputs[frame % _buff_size]->frame != GameInput::NULL_FRAME;
+	}
+
+	if (_last_predicted_input != GameInput::NULL_FRAME && frame <= _last_predicted_input) {
+		return true;
+	}
+
+	return CanPredictInput();
+}
+
 bool Gekko::InputBuffer::CanPredictInput() {
 	if (_first_predicted_input == GameInput::NULL_FRAME) {
 		return _input_prediction_window > 0;

@@ -14,6 +14,8 @@ Gekko::GameSession::GameSession()
     _runahead_start_frame = GameInput::NULL_FRAME;
     _runahead_frames = 0;
     _input_prediction_window = 0;
+    _save_stride = 1;
+    _tick_time_us = 0;
     _health_frame = 0;
     _health_captured = false;
     _checksum_captures = 0;
@@ -40,7 +42,7 @@ void Gekko::GameSession::Init(GekkoConfig* config)
     _sync.Init(_config.num_players, _config.input_size);
 
     // setup message system.
-    _msg.Init(_config.num_players, _config.input_size, _config.state_size);
+    _msg.Init(_config.num_players, _config.input_size, _config.state_size, false, _config.desync_detection);
 
     // setup game event system
     _game_events.Init(_config.input_size * _config.num_players);
@@ -75,6 +77,42 @@ void Gekko::GameSession::SetInputPredictionWindow(u8 window)
     for (auto& remote : _msg.remotes) {
         _sync.SetInputPredictionWindow(remote->handle, _input_prediction_window);
     }
+}
+
+void Gekko::GameSession::SetSaveStride(u8 stride)
+{
+    _save_stride = std::clamp<u8>(stride, 1, 4);
+}
+
+bool Gekko::GameSession::ShouldSaveFrame(Frame frame) const
+{
+    if (_save_stride <= 1) {
+        return true;
+    }
+
+    if (frame <= 0 || _last_saved_frame < 0) {
+        return true;
+    }
+
+    return (frame % (Frame)_save_stride) == 0;
+}
+
+Frame Gekko::GameSession::FindSavedSyncFrame(Frame target_frame)
+{
+    if (_config.limited_saving) {
+        return _last_saved_frame;
+    }
+
+    const Frame capacity = (Frame)_storage.Capacity();
+    const Frame floor_frame = std::max<Frame>(GameInput::NULL_FRAME, _sync.GetCurrentFrame() - capacity + 1);
+    for (Frame cand = target_frame; cand >= floor_frame; --cand) {
+        auto* saved = _storage.GetState(cand);
+        if (saved != nullptr && saved->frame == cand && saved->state_len > 0) {
+            return cand;
+        }
+    }
+
+    return _last_saved_frame <= target_frame ? _last_saved_frame : target_frame;
 }
 
 void Gekko::GameSession::SetLocalDelay(i32 player, u8 delay)
@@ -214,40 +252,51 @@ GekkoGameEvent** Gekko::GameSession::UpdateSession(i32* count)
         // add inputs so we can continue the session.
         AddDisconnectedPlayerInputs();
 
-        // rewind any runahead frames from the previous tick
-        RewindRunahead();
-
-        // store the frames that went by for the replay
-        UpdateRecording();
-
-        // check if we need to rollback
-        HandleRollback();
-
-        // check if we need to save the confirmed frame
-        HandleSavingConfirmedFrame();
-
-        // check if the session is still doing alright.
-        SessionIntegrityCheck();
-
-        // Sessions which do not hold a recent enough rollback save create one
-        // on demand when a spectator joins late.
-        CaptureSpectatorState();
-
-        // then advance the session
-        if (ShouldStallAdvance() || !_game_events.AddAdvanceEvent(_sync, false, _runahead_frames > 0)) {
+        // If the real frame will stall and no rollback or confirmed save needs to run, leave any
+        // runahead display state intact instead of rewinding and running a phantom display frame.
+        // With runahead on, a rollback also waits for a tick that reaches the display frame: the host
+        // ends its rollback there, and UNI2 cuts the sounds of every frame not yet re-simulated.
+        const bool will_stall = ShouldStallAdvance() || !_sync.CanAdvance();
+        const bool rewind_due = RollbackPending() || ConfirmedSaveDue();
+        if (will_stall && (_runahead_frames > 0 || !rewind_due)) {
             _rollback_stats.stalls++;
         }
         else {
-            if (!_config.limited_saving) {
-                _game_events.AddSaveEvent(_sync, _storage, &_last_saved_frame);
-            }
-            CaptureHealthState(_sync.GetCurrentFrame());
-            CaptureChecksumState(_sync.GetCurrentFrame());
-            _sync.IncrementFrame();
-        }
+            // rewind any runahead frames from the previous tick
+            RewindRunahead();
 
-        // run ahead if configured
-        HandleRunahead();
+            // store the frames that went by for the replay
+            UpdateRecording();
+
+            // check if we need to rollback
+            HandleRollback();
+
+            // check if we need to save the confirmed frame
+            HandleSavingConfirmedFrame();
+
+            // check if the session is still doing alright.
+            SessionIntegrityCheck();
+
+            // Sessions which do not hold a recent enough rollback save create one
+            // on demand when a spectator joins late.
+            CaptureSpectatorState();
+
+            // then advance the session
+            if (ShouldStallAdvance() || !_game_events.AddAdvanceEvent(_sync, false, _runahead_frames > 0)) {
+                _rollback_stats.stalls++;
+            }
+            else {
+                if (!_config.limited_saving && ShouldSaveFrame(_sync.GetCurrentFrame())) {
+                    _game_events.AddSaveEvent(_sync, _storage, &_last_saved_frame);
+                }
+                CaptureHealthState(_sync.GetCurrentFrame());
+                CaptureChecksumState(_sync.GetCurrentFrame());
+                _sync.IncrementFrame();
+
+                // run ahead only when the real frame actually advanced
+                HandleRunahead();
+            }
+        }
     }
 
     *count = _game_events.Count();
@@ -276,6 +325,60 @@ f32 Gekko::GameSession::FramesAhead()
         }
     }
     return ahead;
+}
+
+void Gekko::GameSession::SetTickTimeUs(i64 tick_time_us)
+{
+    _tick_time_us = tick_time_us;
+    _msg.SetExternalClockUs(tick_time_us);
+}
+
+i32 Gekko::GameSession::LastPhaseWasteUs()
+{
+    for (auto& remote : _msg.remotes) {
+        if (remote->GetStatus() == Connected) {
+            return (i32)remote->local_phase_waste_q8 * 16667 / 256;
+        }
+    }
+    return 0;
+}
+
+i32 Gekko::GameSession::RemotePhaseWasteUs()
+{
+    for (auto& remote : _msg.remotes) {
+        if (remote->GetStatus() == Connected) {
+            return (i32)remote->remote_phase_waste_q8 * 16667 / 256;
+        }
+    }
+    return 0;
+}
+
+f32 Gekko::GameSession::LiveRttMs()
+{
+    for (auto& remote : _msg.remotes) {
+        if (remote->GetStatus() == Connected) {
+            const f32 avg = remote->stats.CalculateAvgRTT();
+            return avg > 0.f ? avg : (f32)remote->stats.LastRTT();
+        }
+    }
+    return 0.f;
+}
+
+f32 Gekko::GameSession::LastRttSampleMs(u32* out_seq)
+{
+    if (out_seq) {
+        *out_seq = 0;
+    }
+
+    for (auto& remote : _msg.remotes) {
+        if (remote->GetStatus() == Connected && remote->stats.rtt_sample_seq > 0) {
+            if (out_seq) {
+                *out_seq = remote->stats.rtt_sample_seq;
+            }
+            return (f32)remote->stats.LastRTT();
+        }
+    }
+    return 0.f;
 }
 
 void Gekko::GameSession::NetworkStats(i32 player, GekkoNetworkStats* stats)
@@ -677,7 +780,7 @@ void Gekko::GameSession::HandleRollback()
     current = _sync.GetCurrentFrame();
     const Frame min = _sync.GetMinIncorrectFrame();
 
-    const Frame sync_frame = _config.limited_saving ? _last_saved_frame : min - 1;
+    const Frame sync_frame = FindSavedSyncFrame(min - 1);
     // never keep a save beyond the confirmed frame, a disconnect claim may
     // still change inputs past it and the save would bake in the wrong ones.
     const Frame frame_to_save = std::min(std::min(current - 1, min), GetConfirmedFrame());
@@ -689,7 +792,10 @@ void Gekko::GameSession::HandleRollback()
 
     for (Frame frame = sync_frame + 1; frame < current; frame++) {
         _game_events.AddAdvanceEvent(_sync, true);
-        if (!_config.limited_saving || frame == frame_to_save) {
+        const bool should_save = _config.limited_saving
+            ? (frame == frame_to_save)
+            : (ShouldSaveFrame(frame) || frame == frame_to_save);
+        if (should_save) {
             _game_events.AddSaveEvent(_sync, _storage, &_last_saved_frame);
         }
         CaptureHealthState(frame);
@@ -784,15 +890,26 @@ void Gekko::GameSession::HandleReceivedInputs()
             const Frame min_frame = last_added - (i32)input_q.size() + 1;
             const Frame current_frame = _sync.GetCurrentFrame();
             const Frame local_delay = (Frame)GetMinLocalDelay();
+            i32 phase_waste_us = 0;
+            if (_tick_time_us > 0 && remote->last_recv_time_us > 0 && _tick_time_us >= remote->last_recv_time_us) {
+                const i64 delta = _tick_time_us - remote->last_recv_time_us;
+                phase_waste_us = (i32)std::min<i64>(delta, 16667);
+            }
+            const u8 phase_q8 = (u8)std::clamp<i32>(phase_waste_us * 256 / 16667, 0, 255);
+            const i32 phase_q4 = phase_waste_us * 16 / 16667;
+            bool added_any = false;
             for (int i = last_recv; i <= clamped_last; i++) {
                 if (i >= min_frame) {
                     int current_idx = i - min_frame;
                     u8* input = input_q[current_idx].get();
                     _sync.AddRemoteInput(handle, input, i);
-                    // + delay: each peer then rolls back latency - own delay
-                    const i8 local_adv = (i8)(current_frame - i + local_delay);
-                    _msg.SendInputAck(handle, i, local_adv);
+                    added_any = true;
                 }
+            }
+            if (added_any) {
+                const i32 raw_q4 = (current_frame - clamped_last + local_delay) * 16 - phase_q4;
+                const i16 local_adv_q4 = (i16)std::clamp<i32>(raw_q4, -32000, 32000);
+                _msg.QueuePiggybackAck(handle, clamped_last, local_adv_q4, phase_q8);
             }
         }
     }
@@ -812,13 +929,14 @@ void Gekko::GameSession::SendLocalInputs()
                 }
                 _msg.AddInput(frame, player->handle, input.get());
             }
-            // Record per-peer advantage snapshot once per actual game frame
             if (frame == current) {
                 const Frame current_frame = _sync.GetCurrentFrame();
                 for (auto& remote : _msg.remotes) {
                     if (remote->GetStatus() == Connected) {
-                        const i8 local_adv = (i8)(current_frame - _sync.GetLastReceivedFrom(remote->handle) + (Frame)delay);
-                        remote->adv_history.SetLocalAdvantage(local_adv);
+                        const i32 phase_q4 = (i32)remote->local_phase_waste_q8 / 16;
+                        const i32 raw_q4 = (current_frame - _sync.GetLastReceivedFrom(remote->handle) + (Frame)delay) * 16 - phase_q4;
+                        const i16 local_adv_q4 = (i16)std::clamp<i32>(raw_q4, -32000, 32000);
+                        remote->adv_history.SetLocalAdvantage(local_adv_q4);
                         remote->adv_history.Update(frame);
                     }
                 }

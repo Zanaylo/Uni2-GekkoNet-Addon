@@ -48,13 +48,17 @@ namespace Gekko {
         u16 input_count;
         u16 total_size;
         bool compressed;
+        Frame ack_frame = -1;
+        i16 frame_advantage_q4 = 0;
+        u8 phase_waste_q8 = 0;
 
         std::vector<u8> inputs;
     };
 
     struct InputAckMsg {
         Frame ack_frame;
-        i8 frame_advantage;
+        i16 frame_advantage_q4;
+        u8 phase_waste_q8 = 0;
     };
 
     struct SyncMsg {
@@ -123,8 +127,10 @@ namespace Gekko {
         static const u64 DISCONNECT_MSG_DELAY = 200;
         static const u64 DISCONNECT_CLAIM_HOLD = 2000;
         static const u64 SYNC_MSG_DELAY = 200;
-        static const u64 NET_CHECK_DELAY = 500;
-        static const u64 INPUT_RETRY_INTERVAL = 200;
+        static const u64 NET_CHECK_DELAY = 250;
+        static const u64 INPUT_RETRY_INTERVAL = 16;
+        static const u64 INPUT_RETRY_IDLE_INTERVAL = 60;
+        static const u64 INPUT_RETRY_BACKOFF_MS = 500;
         static const u32 RTT_HISTORY_SIZE = 10;
 
         Frame last_acked_frame = -1;
@@ -139,6 +145,7 @@ namespace Gekko {
         u64 last_bandwidth_update = 0;
 
         std::vector<u16> rtt;
+        u32 rtt_sample_seq = 0;
 
         void AddRTT(u16 rtt_ms);
         void UpdateBandwidth();

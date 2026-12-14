@@ -6,8 +6,10 @@
 
 namespace
 {
+	// k_EP2PSendUnreliableNoDelay drops stale packets if the session is reconnecting instead of queueing bursts.
 	constexpr int kSendUnreliableNoDelay = 1;
 	constexpr uint32_t kPublishRetryMs = 3000;
+	constexpr uint32_t kNegotiationBufferBytes = 128;
 
 	using AccessorFn = void* (__cdecl*)();
 	using SendP2PPacketFn = bool (__cdecl*)(void*, uint64_t, const void*, uint32_t, int, int);
@@ -15,6 +17,8 @@ namespace
 	using ReadP2PPacketFn = bool (__cdecl*)(void*, void*, uint32_t, uint32_t*, uint64_t*, int);
 	using SetLobbyMemberDataFn = void (__cdecl*)(void*, uint64_t, const char*, const char*);
 	using GetLobbyMemberDataFn = const char* (__cdecl*)(void*, uint64_t, uint64_t, const char*);
+	using GetNumLobbyMembersFn = int (__cdecl*)(void*, uint64_t);
+	using GetLobbyMemberByIndexFn = uint64_t (__cdecl*)(void*, uint64_t, int);
 
 	AccessorFn g_netAccessor = nullptr;
 	SendP2PPacketFn g_sendP2P = nullptr;
@@ -24,6 +28,22 @@ namespace
 	AccessorFn g_matchmakingAccessor = nullptr;
 	SetLobbyMemberDataFn g_setLobbyMemberData = nullptr;
 	GetLobbyMemberDataFn g_getLobbyMemberData = nullptr;
+	GetNumLobbyMembersFn g_getNumLobbyMembers = nullptr;
+	GetLobbyMemberByIndexFn g_getLobbyMemberByIndex = nullptr;
+
+	int64_t QpcNowUs()
+	{
+		static const int64_t freq = []
+		{
+			LARGE_INTEGER f = {};
+			QueryPerformanceFrequency(&f);
+			return f.QuadPart > 0 ? f.QuadPart : 1;
+		}();
+
+		LARGE_INTEGER now = {};
+		QueryPerformanceCounter(&now);
+		return (now.QuadPart * 1000000LL) / freq;
+	}
 
 	void* SafeCallAccessor(AccessorFn fn)
 	{
@@ -53,20 +73,33 @@ namespace
 		}
 	}
 
-	bool SafeGetLobbyFlags(
-		void* matchmaking,
-		uint64_t lobbyId,
-		uint64_t peerSteamId,
-		const char* gekkoKey,
-		const char* modKey,
-		const char*& outGekko,
-		const char*& outMod)
+	bool SafeGetLobbyFlags(void* matchmaking, uint64_t lobbyId, uint64_t peerSteamId, const char* gekkoKey,
+		const char* modKey, const char*& outGekko, const char*& outMod)
 	{
 		__try
 		{
 			outGekko = g_getLobbyMemberData(matchmaking, lobbyId, peerSteamId, gekkoKey);
 			outMod = g_getLobbyMemberData(matchmaking, lobbyId, peerSteamId, modKey);
 			return true;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return false;
+		}
+	}
+
+	bool SafeIsLobbyMember(void* matchmaking, uint64_t lobbyId, uint64_t steamId)
+	{
+		__try
+		{
+			const int count = g_getNumLobbyMembers(matchmaking, lobbyId);
+			const int clamped = count > 64 ? 64 : count;
+			for (int i = 0; i < clamped; ++i)
+			{
+				if (g_getLobbyMemberByIndex(matchmaking, lobbyId, i) == steamId)
+					return true;
+			}
+			return false;
 		}
 		__except (EXCEPTION_EXECUTE_HANDLER)
 		{
@@ -86,11 +119,12 @@ namespace
 		}
 	}
 
-	bool SafeHasPacket(void* net, int channel, uint32_t& outAvail)
+	bool SafeHasPacket(void* net, int channel)
 	{
 		__try
 		{
-			return g_isAvailable(net, &outAvail, channel) && outAvail > 0;
+			uint32_t available = 0;
+			return g_isAvailable(net, &available, channel) && available > 0;
 		}
 		__except (EXCEPTION_EXECUTE_HANDLER)
 		{
@@ -98,16 +132,8 @@ namespace
 		}
 	}
 
-	void SafePopPacket(
-		void* net,
-		void* buffer,
-		uint32_t capacity,
-		int channel,
-		bool& outHadPacket,
-		bool& outReadOk,
-		uint32_t& outAvail,
-		uint32_t& outGot,
-		uint64_t& outSender)
+	void SafePopPacket(void* net, void* buffer, uint32_t capacity, int channel, bool& outHadPacket, bool& outReadOk,
+		uint32_t& outAvail, uint32_t& outGot, uint64_t& outSender)
 	{
 		__try
 		{
@@ -120,6 +146,12 @@ namespace
 			outHadPacket = false;
 			outReadOk = false;
 		}
+	}
+
+	template <typename T>
+	T SteamExport(HMODULE steam, const char* name)
+	{
+		return reinterpret_cast<T>(GetProcAddress(steam, name));
 	}
 }
 
@@ -140,22 +172,20 @@ namespace GekkoAddon::Infra
 		if (steam == nullptr)
 			return false;
 
-		g_netAccessor = reinterpret_cast<AccessorFn>(GetProcAddress(steam, "SteamAPI_SteamNetworking_v006"));
-		g_sendP2P = reinterpret_cast<SendP2PPacketFn>(GetProcAddress(steam, "SteamAPI_ISteamNetworking_SendP2PPacket"));
-		g_isAvailable = reinterpret_cast<IsP2PPacketAvailableFn>(
-			GetProcAddress(steam, "SteamAPI_ISteamNetworking_IsP2PPacketAvailable"));
-		g_readP2P = reinterpret_cast<ReadP2PPacketFn>(GetProcAddress(steam, "SteamAPI_ISteamNetworking_ReadP2PPacket"));
-
-		g_matchmakingAccessor = reinterpret_cast<AccessorFn>(GetProcAddress(steam, "SteamAPI_SteamMatchmaking_v009"));
-		g_setLobbyMemberData = reinterpret_cast<SetLobbyMemberDataFn>(
-			GetProcAddress(steam, "SteamAPI_ISteamMatchmaking_SetLobbyMemberData"));
-		g_getLobbyMemberData = reinterpret_cast<GetLobbyMemberDataFn>(
-			GetProcAddress(steam, "SteamAPI_ISteamMatchmaking_GetLobbyMemberData"));
+		g_netAccessor = SteamExport<AccessorFn>(steam, "SteamAPI_SteamNetworking_v006");
+		g_sendP2P = SteamExport<SendP2PPacketFn>(steam, "SteamAPI_ISteamNetworking_SendP2PPacket");
+		g_isAvailable = SteamExport<IsP2PPacketAvailableFn>(steam, "SteamAPI_ISteamNetworking_IsP2PPacketAvailable");
+		g_readP2P = SteamExport<ReadP2PPacketFn>(steam, "SteamAPI_ISteamNetworking_ReadP2PPacket");
+		g_matchmakingAccessor = SteamExport<AccessorFn>(steam, "SteamAPI_SteamMatchmaking_v009");
+		g_setLobbyMemberData = SteamExport<SetLobbyMemberDataFn>(steam, "SteamAPI_ISteamMatchmaking_SetLobbyMemberData");
+		g_getLobbyMemberData = SteamExport<GetLobbyMemberDataFn>(steam, "SteamAPI_ISteamMatchmaking_GetLobbyMemberData");
+		g_getNumLobbyMembers = SteamExport<GetNumLobbyMembersFn>(steam, "SteamAPI_ISteamMatchmaking_GetNumLobbyMembers");
+		g_getLobbyMemberByIndex = SteamExport<GetLobbyMemberByIndexFn>(steam, "SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex");
 
 		if (g_netAccessor == nullptr || g_sendP2P == nullptr || g_isAvailable == nullptr || g_readP2P == nullptr)
 			return false;
 
-		if (GetNetworking() == nullptr)
+		if (SafeCallAccessor(g_netAccessor) == nullptr)
 			return false;
 
 		m_adapter.send_data = &SteamTransport::AdapterSend;
@@ -163,16 +193,6 @@ namespace GekkoAddon::Infra
 		m_adapter.free_data = &SteamTransport::AdapterFree;
 		m_ready = true;
 		return true;
-	}
-
-	void* SteamTransport::GetNetworking() const
-	{
-		return SafeCallAccessor(g_netAccessor);
-	}
-
-	void* SteamTransport::GetMatchmaking() const
-	{
-		return SafeCallAccessor(g_matchmakingAccessor);
 	}
 
 	void SteamTransport::PublishLobbyPresence(uint64_t lobbyId, bool enabled)
@@ -184,11 +204,8 @@ namespace GekkoAddon::Infra
 			m_lastPublishMs = 0;
 		}
 
-		if (lobbyId == 0 || !Initialize())
-			return;
-
 		const int desired = enabled ? 1 : 0;
-		if (m_publishedState == desired)
+		if (lobbyId == 0 || m_publishedState == desired || !Initialize() || g_setLobbyMemberData == nullptr)
 			return;
 
 		const uint32_t now = GetTickCount();
@@ -196,8 +213,8 @@ namespace GekkoAddon::Infra
 			return;
 
 		m_lastPublishMs = now;
-		void* const matchmaking = GetMatchmaking();
-		if (matchmaking == nullptr || g_setLobbyMemberData == nullptr)
+		void* const matchmaking = SafeCallAccessor(g_matchmakingAccessor);
+		if (matchmaking == nullptr)
 			return;
 
 		if (SafeSetLobbyMemberData(matchmaking, lobbyId, kLobbyGekkoKey, enabled ? "1" : "0"))
@@ -206,11 +223,11 @@ namespace GekkoAddon::Infra
 
 	Domain::LobbyPeerKnowledge SteamTransport::QueryLobbyPeer(uint64_t lobbyId, uint64_t peerSteamId)
 	{
-		if (lobbyId == 0 || peerSteamId == 0 || !Initialize())
+		if (lobbyId == 0 || peerSteamId == 0 || !Initialize() || g_getLobbyMemberData == nullptr)
 			return Domain::LobbyPeerKnowledge::Unknown;
 
-		void* const matchmaking = GetMatchmaking();
-		if (matchmaking == nullptr || g_getLobbyMemberData == nullptr)
+		void* const matchmaking = SafeCallAccessor(g_matchmakingAccessor);
+		if (matchmaking == nullptr)
 			return Domain::LobbyPeerKnowledge::Unknown;
 
 		const char* gekkoVal = nullptr;
@@ -230,34 +247,22 @@ namespace GekkoAddon::Infra
 		return Domain::LobbyPeerKnowledge::Unknown;
 	}
 
-	void SteamTransport::ClearAllowedPeers()
+	bool SteamTransport::IsLobbyMember(uint64_t lobbyId, uint64_t steamId)
 	{
-		m_allowedPeerCount = 0;
-	}
-
-	void SteamTransport::AddAllowedPeer(uint64_t steamId)
-	{
-		if (steamId == 0 || IsPeerAllowed(steamId) || m_allowedPeerCount >= kMaxAllowedPeers)
-			return;
-
-		m_allowedPeers[m_allowedPeerCount++] = steamId;
-	}
-
-	bool SteamTransport::IsPeerAllowed(uint64_t steamId) const
-	{
-		if (steamId == 0)
-			return false;
-
-		for (int i = 0; i < m_allowedPeerCount; ++i)
+		if (lobbyId == 0 || steamId == 0 || !Initialize() ||
+			g_getNumLobbyMembers == nullptr || g_getLobbyMemberByIndex == nullptr)
 		{
-			if (m_allowedPeers[i] == steamId)
-				return true;
+			return false;
 		}
 
-		return false;
+		void* const matchmaking = SafeCallAccessor(g_matchmakingAccessor);
+		if (matchmaking == nullptr)
+			return false;
+
+		return SafeIsLobbyMember(matchmaking, lobbyId, steamId);
 	}
 
-	bool SteamTransport::SendRaw(uint64_t peerSteamId, const void* data, int length, int channel) const
+	bool SteamTransport::SendChannel(uint64_t peerSteamId, const void* data, int length, int channel) const
 	{
 		if (!m_ready || peerSteamId == 0 || data == nullptr || length <= 0 ||
 			static_cast<uint32_t>(length) > kMaxPacketBytes)
@@ -265,29 +270,24 @@ namespace GekkoAddon::Infra
 			return false;
 		}
 
-		void* const net = GetNetworking();
+		void* const net = SafeCallAccessor(g_netAccessor);
 		if (net == nullptr)
 			return false;
 
 		return SafeSendP2P(net, peerSteamId, data, static_cast<uint32_t>(length), channel);
 	}
 
-	bool SteamTransport::PopRaw(
-		void* buffer,
-		uint32_t capacity,
-		uint32_t& outSize,
-		uint64_t& outSender,
-		bool& outOversized,
-		int channel) const
+	bool SteamTransport::PopChannel(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender,
+		bool& outUsable, int channel) const
 	{
 		outSize = 0;
 		outSender = 0;
-		outOversized = false;
+		outUsable = false;
 
 		if (!m_ready || buffer == nullptr || capacity == 0)
 			return false;
 
-		void* const net = GetNetworking();
+		void* const net = SafeCallAccessor(g_netAccessor);
 		if (net == nullptr)
 			return false;
 
@@ -296,18 +296,12 @@ namespace GekkoAddon::Infra
 		uint32_t avail = 0;
 		uint32_t got = 0;
 		uint64_t sender = 0;
-
 		SafePopPacket(net, buffer, capacity, channel, hadPacket, readOk, avail, got, sender);
 
 		if (!hadPacket)
 			return false;
 
-		if (!readOk || avail > capacity || got == 0 || got > capacity)
-		{
-			outOversized = true;
-			return true;
-		}
-
+		outUsable = readOk && avail <= capacity && got != 0 && got <= capacity;
 		outSize = got;
 		outSender = sender;
 		return true;
@@ -315,27 +309,21 @@ namespace GekkoAddon::Infra
 
 	void SteamTransport::DrainChannel(int channel) const
 	{
-		if (!m_ready)
-			return;
-
 		uint8_t discard[kMaxPacketBytes] = {};
 		uint32_t size = 0;
 		uint64_t sender = 0;
-		bool oversized = false;
+		bool usable = false;
 
 		for (int n = 0; n < kMaxDrainPerPoll * 2; ++n)
 		{
-			if (!PopRaw(discard, sizeof(discard), size, sender, oversized, channel))
-				break;
+			if (!PopChannel(discard, sizeof(discard), size, sender, usable, channel))
+				return;
 		}
 	}
 
-	bool SteamTransport::SendNegotiation(uint64_t peerSteamId, const Domain::WirePacket& packet)
+	bool SteamTransport::SendNegotiation(const Domain::WirePacket& packet)
 	{
-		if (!Initialize())
-			return false;
-
-		return SendRaw(peerSteamId, &packet, static_cast<int>(sizeof(packet)), kNegotiationChannel);
+		return Initialize() && SendChannel(m_peer, &packet, static_cast<int>(sizeof(packet)), kNegotiationChannel);
 	}
 
 	bool SteamTransport::ReceiveNegotiation(Domain::WirePacket& outPacket, uint64_t& outSender)
@@ -343,23 +331,20 @@ namespace GekkoAddon::Infra
 		if (!Initialize())
 			return false;
 
-		uint8_t buffer[128] = {};
+		uint8_t buffer[kNegotiationBufferBytes] = {};
 		uint32_t size = 0;
 		uint64_t sender = 0;
-		bool oversized = false;
+		bool usable = false;
 
 		for (int n = 0; n < kMaxDrainPerPoll; ++n)
 		{
-			if (!PopRaw(buffer, sizeof(buffer), size, sender, oversized, kNegotiationChannel))
+			if (!PopChannel(buffer, sizeof(buffer), size, sender, usable, kNegotiationChannel))
 				return false;
 
-			if (oversized)
+			if (!usable || sender != m_peer)
 				continue;
 
-			if (m_allowedPeerCount > 0 && !IsPeerAllowed(sender))
-				continue;
-
-			if (!Domain::NegotiationProtocol::IsValidPacket(buffer, static_cast<int>(size), outPacket))
+			if (!Domain::NegotiationProtocol::Parse(buffer, static_cast<int>(size), outPacket))
 				continue;
 
 			outSender = sender;
@@ -369,27 +354,51 @@ namespace GekkoAddon::Infra
 		return false;
 	}
 
-	void SteamTransport::DrainNegotiation()
+	bool SteamTransport::SendSpectator(uint64_t targetSteamId, const void* data, int length)
 	{
-		DrainChannel(kNegotiationChannel);
+		return Initialize() && SendChannel(targetSteamId, data, length, kSpectatorChannel);
 	}
 
-	bool SteamTransport::HasChannel1Packet()
+	bool SteamTransport::ReceiveSpectator(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender)
 	{
 		if (!Initialize())
 			return false;
 
-		void* const net = GetNetworking();
-		if (net == nullptr)
-			return false;
+		bool usable = false;
+		for (int n = 0; n < kMaxDrainPerPoll; ++n)
+		{
+			if (!PopChannel(buffer, capacity, outSize, outSender, usable, kSpectatorChannel))
+				return false;
 
-		uint32_t avail = 0;
-		return SafeHasPacket(net, kGgpoChannel, avail);
+			if (usable)
+				return true;
+		}
+		return false;
 	}
 
-	void SteamTransport::DrainGekkoChannel()
+	int64_t SteamTransport::NowUs() const
 	{
+		return QpcNowUs();
+	}
+
+	void SteamTransport::DrainSessionChannels()
+	{
+		if (!Initialize())
+			return;
+
+		DrainChannel(kNegotiationChannel);
 		DrainChannel(kGekkoChannel);
+		DrainChannel(kSpectatorChannel);
+		DrainChannel(kGgpoChannel);
+	}
+
+	bool SteamTransport::HasGgpoTraffic()
+	{
+		if (!Initialize())
+			return false;
+
+		void* const net = SafeCallAccessor(g_netAccessor);
+		return net != nullptr && SafeHasPacket(net, kGgpoChannel);
 	}
 
 	GekkoNetAdapter* SteamTransport::Adapter()
@@ -406,10 +415,10 @@ namespace GekkoAddon::Infra
 		memcpy(&peerSteamId, addr->data, sizeof(peerSteamId));
 
 		SteamTransport& self = Instance();
-		if (!self.IsPeerAllowed(peerSteamId))
+		if (peerSteamId != self.m_peer)
 			return;
 
-		self.SendRaw(peerSteamId, data, length, kGekkoChannel);
+		self.SendChannel(peerSteamId, data, length, kGekkoChannel);
 	}
 
 	GekkoNetResult** SteamTransport::AdapterReceive(int* length)
@@ -422,12 +431,12 @@ namespace GekkoAddon::Infra
 			PacketSlot& slot = self.m_pool[count];
 			uint32_t got = 0;
 			uint64_t sender = 0;
-			bool oversized = false;
+			bool usable = false;
 
-			if (!self.PopRaw(slot.payload, kMaxPacketBytes, got, sender, oversized, kGekkoChannel))
+			if (!self.PopChannel(slot.payload, kMaxPacketBytes, got, sender, usable, kGekkoChannel))
 				break;
 
-			if (oversized || !self.IsPeerAllowed(sender))
+			if (!usable || sender != self.m_peer)
 				continue;
 
 			slot.steamId = sender;
@@ -435,8 +444,8 @@ namespace GekkoAddon::Infra
 			slot.result.addr.size = sizeof(slot.steamId);
 			slot.result.data = slot.payload;
 			slot.result.data_len = got;
-			self.m_results[count] = &slot.result;
-			++count;
+			slot.result.recv_time_us = 0;
+			self.m_results[count++] = &slot.result;
 		}
 
 		*length = count;
@@ -445,6 +454,5 @@ namespace GekkoAddon::Infra
 
 	void SteamTransport::AdapterFree(void*)
 	{
-		// Packet slots live in the fixed m_pool array and are reused on the next poll.
 	}
 }

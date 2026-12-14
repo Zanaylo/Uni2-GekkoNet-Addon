@@ -1,51 +1,41 @@
 #include "Domain/NegotiationProtocol.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 namespace
 {
-	int ClampPrediction(int value)
+	constexpr int kMinParsedBytes = static_cast<int>(offsetof(GekkoAddon::Domain::WirePacket, kind) + 1);
+	constexpr int kLargestWireMs = 0xFFFF;
+	constexpr int kLargestWireSamples = 0xFF;
+
+	uint16_t ToWireMs(int ms)
 	{
-		return (std::max)(GekkoAddon::Domain::NegotiationProtocol::kMinPrediction,
-			(std::min)(value, GekkoAddon::Domain::NegotiationProtocol::kMaxPrediction));
-	}
-
-	uint32_t ClampTimeout(int configuredMs, GekkoAddon::Domain::LobbyPeerKnowledge knowledge)
-	{
-		const uint32_t clamped = static_cast<uint32_t>(
-			(std::max)(GekkoAddon::Domain::NegotiationProtocol::kMinTimeoutMs,
-				(std::min)(configuredMs, GekkoAddon::Domain::NegotiationProtocol::kMaxTimeoutMs)));
-
-		if (knowledge == GekkoAddon::Domain::LobbyPeerKnowledge::HasGekkoNet)
-			return (std::max)(clamped, GekkoAddon::Domain::NegotiationProtocol::kLobbyKnownTimeoutMs);
-
-		return clamped;
+		return static_cast<uint16_t>(std::clamp(ms, 0, kLargestWireMs));
 	}
 }
 
 namespace GekkoAddon::Domain
 {
-	void NegotiationProtocol::Begin(
-		uint64_t localSteamId,
-		uint64_t remoteSteamId,
-		uint32_t nonce,
-		const Core::Config& config,
-		LobbyPeerKnowledge lobbyKnowledge,
-		uint32_t nowMs)
+	void Outbox::Push(const WirePacket& packet)
 	{
-		Reset();
+		if (count >= kCapacity)
+			return;
 
+		packets[count++] = packet;
+	}
+
+	void NegotiationProtocol::Begin(uint64_t localSteamId, uint64_t remoteSteamId, bool enabled,
+		LobbyPeerKnowledge knowledge, uint32_t nowMs)
+	{
+		*this = NegotiationProtocol{};
 		m_localSteamId = localSteamId;
 		m_remoteSteamId = remoteSteamId;
-		m_nonce = nonce != 0 ? nonce : 1u;
-		m_localMaxPrediction = ClampPrediction(config.maxPrediction);
-		m_localDesyncCheck = config.desyncCheck;
 		m_startedAtMs = nowMs;
-		m_lastSendAtMs = nowMs;
-		m_timeoutMs = ClampTimeout(config.handshakeTimeoutMs, lobbyKnowledge);
+		m_timeoutMs = knowledge == LobbyPeerKnowledge::HasGekkoNet ? kKnownPeerTimeoutMs : kUnknownPeerTimeoutMs;
 
-		if (!config.enabled)
+		if (!enabled)
 		{
 			Fail(Core::FallbackReason::Disabled);
 			return;
@@ -53,11 +43,11 @@ namespace GekkoAddon::Domain
 
 		if (remoteSteamId == 0)
 		{
-			Fail(Core::FallbackReason::OfflineOrSpectator);
+			Fail(Core::FallbackReason::NotOnlineMatch);
 			return;
 		}
 
-		if (lobbyKnowledge == LobbyPeerKnowledge::MissingGekkoNet)
+		if (knowledge == LobbyPeerKnowledge::MissingGekkoNet)
 		{
 			Fail(Core::FallbackReason::LobbyPeerMissingAddon);
 			return;
@@ -66,31 +56,28 @@ namespace GekkoAddon::Domain
 		m_mode = Core::BackendMode::Negotiating;
 	}
 
-	void NegotiationProtocol::Reset()
+	void NegotiationProtocol::SeedMeasuredPing(int rttMs)
 	{
-		m_mode = Core::BackendMode::Idle;
-		m_fallbackReason = Core::FallbackReason::None;
-		m_agreed = {};
-		m_localSteamId = 0;
-		m_remoteSteamId = 0;
-		m_nonce = 0;
-		m_startedAtMs = 0;
-		m_lastSendAtMs = 0;
-		m_sentInitial = false;
-		m_heardHello = false;
-		m_heardAccept = false;
+		if (m_mode != Core::BackendMode::Negotiating || m_committed || rttMs <= 0 ||
+			static_cast<uint32_t>(rttMs) > kMaxPlausibleRttMs)
+		{
+			return;
+		}
+
+		m_probe.Add(static_cast<uint32_t>(rttMs));
 	}
 
-	bool NegotiationProtocol::IsValidPacket(const void* data, int size, WirePacket& out)
+	bool NegotiationProtocol::Parse(const void* data, int size, WirePacket& out)
 	{
-		if (data == nullptr || size != static_cast<int>(sizeof(WirePacket)))
+		if (data == nullptr || size < kMinParsedBytes)
 			return false;
 
-		memcpy(&out, data, sizeof(out));
+		out = {};
+		memcpy(&out, data, (std::min)(static_cast<size_t>(size), sizeof(out)));
 		return out.magic == Core::kWireMagic;
 	}
 
-	WirePacket NegotiationProtocol::MakeDecline(uint64_t localSteamId, uint64_t remoteSteamId, uint32_t nonce)
+	WirePacket NegotiationProtocol::MakeDecline(uint64_t localSteamId, uint64_t remoteSteamId)
 	{
 		WirePacket packet = {};
 		packet.magic = Core::kWireMagic;
@@ -98,140 +85,206 @@ namespace GekkoAddon::Domain
 		packet.kind = static_cast<uint8_t>(WireKind::Decline);
 		packet.senderSteamId = localSteamId;
 		packet.targetSteamId = remoteSteamId;
-		packet.nonce = nonce;
 		return packet;
 	}
 
-	NegotiationStep NegotiationProtocol::CurrentStep() const
+	WirePacket NegotiationProtocol::Build(WireKind kind) const
 	{
-		NegotiationStep step = {};
-		step.mode = m_mode;
-		step.fallbackReason = m_fallbackReason;
-		step.agreed = m_agreed;
-		return step;
-	}
-
-	WirePacket NegotiationProtocol::BuildPacket(WireKind kind) const
-	{
-		WirePacket packet = {};
-		packet.magic = Core::kWireMagic;
-		packet.version = static_cast<uint16_t>(Core::kProtocolVersion);
+		WirePacket packet = MakeDecline(m_localSteamId, m_remoteSteamId);
 		packet.kind = static_cast<uint8_t>(kind);
-		packet.maxPrediction = static_cast<uint8_t>(m_localMaxPrediction);
-		packet.flags = m_localDesyncCheck ? kWireFlagDesyncCheck : 0;
-		packet.senderSteamId = m_localSteamId;
-		packet.targetSteamId = m_remoteSteamId;
-		packet.nonce = m_nonce;
 		return packet;
 	}
 
-	void NegotiationProtocol::ComputeAgreed(uint8_t remoteMaxPrediction, uint8_t remoteFlags)
+	WirePacket NegotiationProtocol::BuildCommit() const
 	{
-		const int remoteClamped = ClampPrediction(static_cast<int>(remoteMaxPrediction));
-		m_agreed.maxPrediction = (std::min)(m_localMaxPrediction, remoteClamped);
-		m_agreed.desyncCheck = m_localDesyncCheck && ((remoteFlags & kWireFlagDesyncCheck) != 0);
+		const LinkQuality link = m_probe.Measure();
+
+		WirePacket packet = Build(WireKind::Commit);
+		packet.flags = static_cast<uint8_t>((m_peerCommitted ? kWireFlagHaveYourCommit : 0) |
+			kWireFlagCapSdr | kWireFlagCapDualPath | kWireFlagCapSubFramePhase | kWireFlagCapSpectatorStream);
+		packet.rttMs = ToWireMs(link.rttMs);
+		packet.jitterMs = ToWireMs(link.jitterMs);
+		packet.samples = static_cast<uint8_t>((std::min)(link.samples, kLargestWireSamples));
+		return packet;
 	}
 
-	NegotiationStep NegotiationProtocol::Fail(Core::FallbackReason reason)
+	bool NegotiationProtocol::IsFromPeer(const WirePacket& packet, uint64_t fromSteamId) const
+	{
+		if (fromSteamId != m_remoteSteamId || packet.senderSteamId != fromSteamId)
+			return false;
+
+		return packet.targetSteamId == 0 || packet.targetSteamId == m_localSteamId;
+	}
+
+	bool NegotiationProtocol::IsProbing(uint32_t nowMs) const
+	{
+		return !m_committed && m_probe.Count() < kProbeSamples && nowMs - m_heardAtMs < kProbeWindowMs;
+	}
+
+	bool NegotiationProtocol::IsSendDue(uint32_t nowMs, uint32_t intervalMs) const
+	{
+		return !m_sentAny || nowMs - m_lastSendAtMs >= intervalMs;
+	}
+
+	void NegotiationProtocol::MarkSent(uint32_t nowMs)
+	{
+		m_sentAny = true;
+		m_lastSendAtMs = nowMs;
+	}
+
+	void NegotiationProtocol::Fail(Core::FallbackReason reason)
 	{
 		m_mode = Core::BackendMode::FallbackGgpo;
-		m_fallbackReason = reason;
-		return CurrentStep();
+		m_reason = reason;
 	}
 
-	NegotiationStep NegotiationProtocol::HandleHello(const WirePacket& packet, uint32_t nowMs)
+	void NegotiationProtocol::TryFinish()
 	{
-		m_heardHello = true;
-		ComputeAgreed(packet.maxPrediction, packet.flags);
-		m_lastSendAtMs = nowMs;
-
-		if (m_heardAccept)
+		if (m_mode == Core::BackendMode::Negotiating && m_committed && m_peerCommitted)
 			m_mode = Core::BackendMode::GekkoNet;
-
-		NegotiationStep step = CurrentStep();
-		step.sendPacket = true;
-		step.packet = BuildPacket(WireKind::Accept);
-		return step;
 	}
 
-	NegotiationStep NegotiationProtocol::HandleAccept(const WirePacket& packet)
+	void NegotiationProtocol::OnPong(const WirePacket& packet, uint32_t nowMs)
 	{
-		m_heardAccept = true;
-		ComputeAgreed(packet.maxPrediction, packet.flags);
+		if (m_mode != Core::BackendMode::Negotiating || m_committed)
+			return;
 
-		const bool needsReply = !m_heardHello;
-		m_heardHello = true;
-		m_mode = Core::BackendMode::GekkoNet;
+		if (packet.stamp < m_startedAtMs || nowMs - packet.stamp > kMaxPlausibleRttMs)
+			return;
 
-		NegotiationStep step = CurrentStep();
-		if (needsReply)
-		{
-			step.sendPacket = true;
-			step.packet = BuildPacket(WireKind::Accept);
-		}
-		return step;
+		m_probe.Add(nowMs - packet.stamp);
 	}
 
-	NegotiationStep NegotiationProtocol::OnPacket(const WirePacket& packet, uint64_t fromSteamId, uint32_t nowMs)
+	void NegotiationProtocol::OnCommit(const WirePacket& packet)
 	{
-		NegotiationStep step = CurrentStep();
+		m_peerLink.rttMs = static_cast<int>((std::min)(static_cast<uint32_t>(packet.rttMs), kMaxPlausibleRttMs));
+		m_peerLink.jitterMs = static_cast<int>((std::min)(static_cast<uint32_t>(packet.jitterMs), kMaxPlausibleRttMs));
+		m_peerLink.samples = packet.samples;
+		m_peerCaps = static_cast<uint8_t>(packet.flags & ~kWireFlagHaveYourCommit);
+		m_peerCommitted = true;
+		TryFinish();
+	}
+
+	Outbox NegotiationProtocol::OnPacket(const WirePacket& packet, uint64_t fromSteamId, uint32_t nowMs)
+	{
+		Outbox out;
 
 		if (m_mode != Core::BackendMode::Negotiating && m_mode != Core::BackendMode::GekkoNet)
-			return step;
+			return out;
 
-		if (fromSteamId != m_remoteSteamId || packet.senderSteamId != fromSteamId)
-			return step;
+		if (!IsFromPeer(packet, fromSteamId))
+			return out;
 
-		if (packet.targetSteamId != 0 && m_localSteamId != 0 && packet.targetSteamId != m_localSteamId)
-			return step;
+		const bool negotiating = m_mode == Core::BackendMode::Negotiating;
 
 		if (packet.version != static_cast<uint16_t>(Core::kProtocolVersion))
-			return m_mode == Core::BackendMode::Negotiating ? Fail(Core::FallbackReason::ProtocolMismatch) : step;
+		{
+			if (negotiating)
+				Fail(Core::FallbackReason::ProtocolMismatch);
+			return out;
+		}
 
 		const auto kind = static_cast<WireKind>(packet.kind);
 
 		if (kind == WireKind::Decline)
-			return m_mode == Core::BackendMode::Negotiating ? Fail(Core::FallbackReason::PeerDeclined) : step;
-
-		if (m_mode == Core::BackendMode::GekkoNet)
 		{
-			if (kind == WireKind::Hello)
-			{
-				step.sendPacket = true;
-				step.packet = BuildPacket(WireKind::Accept);
-			}
-			return step;
+			if (negotiating)
+				Fail(Core::FallbackReason::PeerDeclined);
+			return out;
 		}
 
-		if (kind == WireKind::Hello)
-			return HandleHello(packet, nowMs);
+		if (!m_heardPeer)
+		{
+			m_heardPeer = true;
+			m_heardAtMs = nowMs;
+		}
 
-		if (kind == WireKind::Accept)
-			return HandleAccept(packet);
+		switch (kind)
+		{
+		case WireKind::Ping:
+		{
+			WirePacket pong = Build(WireKind::Pong);
+			pong.stamp = packet.stamp;
+			out.Push(pong);
+			return out;
+		}
 
-		return step;
+		case WireKind::Pong:
+			OnPong(packet, nowMs);
+			return out;
+
+		case WireKind::Commit:
+			OnCommit(packet);
+			if (m_mode == Core::BackendMode::GekkoNet && (packet.flags & kWireFlagHaveYourCommit) == 0)
+				out.Push(BuildCommit());
+			return out;
+
+		case WireKind::Hello:
+			if (m_mode == Core::BackendMode::GekkoNet)
+				out.Push(BuildCommit());
+			return out;
+
+		default:
+			return out;
+		}
 	}
 
-	NegotiationStep NegotiationProtocol::Tick(uint32_t nowMs, bool channel1HasTraffic)
+	Outbox NegotiationProtocol::Tick(uint32_t nowMs, bool channel1HasTraffic)
 	{
-		NegotiationStep step = CurrentStep();
+		Outbox out;
 
 		if (m_mode != Core::BackendMode::Negotiating)
-			return step;
+			return out;
 
-		if (channel1HasTraffic)
-			return Fail(Core::FallbackReason::Channel1GgpoTraffic);
+		if (channel1HasTraffic && !m_heardPeer)
+		{
+			Fail(Core::FallbackReason::Channel1GgpoTraffic);
+			return out;
+		}
 
 		if (nowMs - m_startedAtMs >= m_timeoutMs)
-			return Fail(Core::FallbackReason::Timeout);
+		{
+			Fail(Core::FallbackReason::Timeout);
+			return out;
+		}
 
-		if (m_sentInitial && nowMs - m_lastSendAtMs < kResendIntervalMs)
-			return step;
+		if (!m_heardPeer)
+		{
+			if (IsSendDue(nowMs, kHelloIntervalMs))
+			{
+				out.Push(Build(WireKind::Hello));
+				MarkSent(nowMs);
+			}
+			return out;
+		}
 
-		m_sentInitial = true;
-		m_lastSendAtMs = nowMs;
-		step.sendPacket = true;
-		step.packet = BuildPacket(m_heardHello ? WireKind::Accept : WireKind::Hello);
-		return step;
+		if (IsProbing(nowMs))
+		{
+			if (IsSendDue(nowMs, kPingIntervalMs))
+			{
+				WirePacket ping = Build(WireKind::Ping);
+				ping.stamp = nowMs;
+				out.Push(ping);
+				MarkSent(nowMs);
+			}
+			return out;
+		}
+
+		if (!m_committed)
+		{
+			m_committed = true;
+			out.Push(BuildCommit());
+			MarkSent(nowMs);
+			TryFinish();
+			return out;
+		}
+
+		if (IsSendDue(nowMs, kCommitIntervalMs))
+		{
+			out.Push(BuildCommit());
+			MarkSent(nowMs);
+		}
+
+		return out;
 	}
 }

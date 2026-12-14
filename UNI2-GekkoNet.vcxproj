@@ -40,8 +40,8 @@
     <NMakeReBuildCommandLine>cmd /c "$(ProjectDir)build.bat" Debug rebuild</NMakeReBuildCommandLine>
     <NMakeCleanCommandLine>cmd /c "$(ProjectDir)build.bat" Debug clean</NMakeCleanCommandLine>
     <NMakeOutput>$(ProjectDir)bin\Debug\GekkoNet.dll</NMakeOutput>
-    <NMakePreprocessorDefinitions>WIN32;_DEBUG;WIN32_LEAN_AND_MEAN;NOMINMAX;_CRT_SECURE_NO_WARNINGS;GEKKONET_STATIC;RMLUI_STATIC_LIB;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
-    <NMakeIncludeSearchPath>$(ProjectDir)src;$(ProjectDir)include;$(ProjectDir)depends\GekkoLib\include;$(ProjectDir)depends\GekkoLib\include\private;$(ProjectDir)depends\GekkoLib\thirdparty;$(ProjectDir)build-debug\_deps\rmlui-src\Include;$(NMakeIncludeSearchPath)</NMakeIncludeSearchPath>
+    <NMakePreprocessorDefinitions>WIN32;_DEBUG;WIN32_LEAN_AND_MEAN;NOMINMAX;_CRT_SECURE_NO_WARNINGS;GEKKONET_STATIC;GEKKONET_NO_ASIO;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
+    <NMakeIncludeSearchPath>$(ProjectDir)src;$(ProjectDir)include;$(ProjectDir)depends\GekkoLib\include;$(ProjectDir)depends\GekkoLib\include\private;$(ProjectDir)depends\GekkoLib\thirdparty;$(NMakeIncludeSearchPath)</NMakeIncludeSearchPath>
     <AdditionalOptions>/std:c++20</AdditionalOptions>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
@@ -49,42 +49,46 @@
     <NMakeReBuildCommandLine>cmd /c "$(ProjectDir)build.bat" Release rebuild</NMakeReBuildCommandLine>
     <NMakeCleanCommandLine>cmd /c "$(ProjectDir)build.bat" Release clean</NMakeCleanCommandLine>
     <NMakeOutput>$(ProjectDir)bin\Release\GekkoNet.dll</NMakeOutput>
-    <NMakePreprocessorDefinitions>WIN32;NDEBUG;WIN32_LEAN_AND_MEAN;NOMINMAX;_CRT_SECURE_NO_WARNINGS;GEKKONET_STATIC;RMLUI_STATIC_LIB;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
-    <NMakeIncludeSearchPath>$(ProjectDir)src;$(ProjectDir)include;$(ProjectDir)depends\GekkoLib\include;$(ProjectDir)depends\GekkoLib\include\private;$(ProjectDir)depends\GekkoLib\thirdparty;$(ProjectDir)build\_deps\rmlui-src\Include;$(NMakeIncludeSearchPath)</NMakeIncludeSearchPath>
+    <NMakePreprocessorDefinitions>WIN32;NDEBUG;WIN32_LEAN_AND_MEAN;NOMINMAX;_CRT_SECURE_NO_WARNINGS;GEKKONET_STATIC;GEKKONET_NO_ASIO;$(NMakePreprocessorDefinitions)</NMakePreprocessorDefinitions>
+    <NMakeIncludeSearchPath>$(ProjectDir)src;$(ProjectDir)include;$(ProjectDir)depends\GekkoLib\include;$(ProjectDir)depends\GekkoLib\include\private;$(ProjectDir)depends\GekkoLib\thirdparty;$(NMakeIncludeSearchPath)</NMakeIncludeSearchPath>
     <AdditionalOptions>/std:c++20</AdditionalOptions>
   </PropertyGroup>
   <ItemGroup>
     <ClCompile Include="src\AddonMain.cpp" />
     <ClCompile Include="src\Core\AddonHost.cpp" />
-    <ClCompile Include="src\Core\ConfigStore.cpp" />
+    <ClCompile Include="src\Core\ConfigReader.cpp" />
     <ClCompile Include="src\Core\InputHistory.cpp" />
-    <ClCompile Include="src\Domain\HudState.cpp" />
+    <ClCompile Include="src\Domain\AutoTuning.cpp" />
+    <ClCompile Include="src\Domain\LinkProbe.cpp" />
     <ClCompile Include="src\Domain\NegotiationProtocol.cpp" />
     <ClCompile Include="src\Domain\PacingPolicy.cpp" />
+    <ClCompile Include="src\Domain\ReadoutText.cpp" />
+    <ClCompile Include="src\Domain\RollbackWindow.cpp" />
+    <ClCompile Include="src\Domain\SoundRewind.cpp" />
+    <ClCompile Include="src\Infra\Clock.cpp" />
     <ClCompile Include="src\Infra\GameMemory.cpp" />
     <ClCompile Include="src\Infra\SteamTransport.cpp" />
     <ClCompile Include="src\Session\GekkoHelpers.cpp" />
     <ClCompile Include="src\Session\HybridSession.cpp" />
-    <ClCompile Include="src\Session\HybridSpectatorSession.cpp" />
     <ClCompile Include="src\Session\SessionBackend.cpp" />
-    <ClCompile Include="src\Ui\GekkoRmlUi.cpp" />
-    <ClCompile Include="src\Ui\HudView.cpp" />
-    <ClCompile Include="src\Ui\LobbySlotTracker.cpp" />
-    <ClCompile Include="src\Ui\RmlD3D9Renderer.cpp" />
-    <ClCompile Include="src\Ui\RmlSystemInterface.cpp" />
-    <ClCompile Include="src\Ui\SettingsView.cpp" />
+    <ClCompile Include="src\Ui\BattleReadout.cpp" />
     <ClCompile Include="tests\UnitTests.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\Addons\AddonApi.h" />
     <ClInclude Include="src\Core\AddonHost.h" />
     <ClInclude Include="src\Core\Config.h" />
-    <ClInclude Include="src\Core\ConfigStore.h" />
+    <ClInclude Include="src\Core\ConfigReader.h" />
     <ClInclude Include="src\Core\InputHistory.h" />
     <ClInclude Include="src\Core\SteamId.h" />
-    <ClInclude Include="src\Domain\HudState.h" />
+    <ClInclude Include="src\Domain\AutoTuning.h" />
+    <ClInclude Include="src\Domain\LinkProbe.h" />
     <ClInclude Include="src\Domain\NegotiationProtocol.h" />
     <ClInclude Include="src\Domain\PacingPolicy.h" />
+    <ClInclude Include="src\Domain\ReadoutText.h" />
+    <ClInclude Include="src\Domain\RollbackWindow.h" />
+    <ClInclude Include="src\Domain\SoundRewind.h" />
+    <ClInclude Include="src\Infra\Clock.h" />
     <ClInclude Include="src\Infra\GameMemory.h" />
     <ClInclude Include="src\Infra\GameOffsets.h" />
     <ClInclude Include="src\Infra\GgpoAbi.h" />
@@ -92,16 +96,9 @@
     <ClInclude Include="src\Infra\SteamTransport.h" />
     <ClInclude Include="src\Session\GekkoHelpers.h" />
     <ClInclude Include="src\Session\HybridSession.h" />
-    <ClInclude Include="src\Session\HybridSpectatorSession.h" />
     <ClInclude Include="src\Session\SessionBackend.h" />
     <ClInclude Include="src\Session\SessionContext.h" />
-    <ClInclude Include="src\Ui\GekkoRmlUi.h" />
-    <ClInclude Include="src\Ui\HudView.h" />
-    <ClInclude Include="src\Ui\LobbySlotTracker.h" />
-    <ClInclude Include="src\Ui\RmlD3D9Renderer.h" />
-    <ClInclude Include="src\Ui\RmlSystemInterface.h" />
-    <ClInclude Include="src\Ui\RmlTemplates.h" />
-    <ClInclude Include="src\Ui\SettingsView.h" />
+    <ClInclude Include="src\Ui\BattleReadout.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="GekkoNet.rc" />
