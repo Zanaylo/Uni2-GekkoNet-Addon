@@ -32,7 +32,7 @@ namespace GekkoAddon::Core
 	constexpr uint32_t kStateBufferBytes = 0x100000;
 
 	constexpr int kAutoInputDelay = -1;
-	constexpr int kDefaultRunahead = 0;
+	constexpr int kDefaultRunahead = 2;
 	constexpr int kAutoSaveStride = 0;
 	constexpr int kDefaultSaveStride = 3;
 

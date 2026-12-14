@@ -8,7 +8,7 @@
 namespace
 {
 	constexpr const char* kAutoChoice = "Auto";
-	constexpr const char* kDefaultRunaheadChoice = "0";
+	constexpr const char* kDefaultRunaheadChoice = kAutoChoice;
 	constexpr const char* kDefaultTransportChoice = "Dual";
 #ifdef GEKKONET_ENABLE_LOOPBACK
 	constexpr const char* kDefaultLoopbackChoice = "Off";

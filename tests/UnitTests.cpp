@@ -1170,14 +1170,14 @@ namespace
 			const int delay = AutoTuning::ResolveDelay(GekkoAddon::Core::kAutoInputDelay, tuning);
 			const int window = AutoTuning::ResolvePredictionWindow(link, delay);
 			const int defaultRunahead = AutoTuning::ResolveRunahead(GekkoAddon::Core::kDefaultRunahead, link, delay);
-			const int optInRunahead = AutoTuning::ResolveRunahead(2, link, delay);
+			const int disabledRunahead = AutoTuning::ResolveRunahead(0, link, delay);
 
 			// Assert
 			EXPECT(delay == row.delay);
-			EXPECT(defaultRunahead == 0);
-			EXPECT(optInRunahead == row.runahead);
+			EXPECT(defaultRunahead == row.runahead);
+			EXPECT(disabledRunahead == 0);
 			EXPECT(window == row.window);
-			EXPECT(delay + optInRunahead <= AutoTuning::kMaxTotalDelay);
+			EXPECT(delay + defaultRunahead <= AutoTuning::kMaxTotalDelay);
 		}
 	}
 
