@@ -13,6 +13,7 @@ namespace GekkoAddon::Core
 		static constexpr uint32_t kMinApiVersion = 3u;
 		static constexpr uint32_t kGameTextApiVersion = 6u;
 		static constexpr uint32_t kTimingApiVersion = 7u;
+		static constexpr uint32_t kGameIdApiVersion = 8u;
 
 		bool Bind(const Uni2AddonHost* host);
 		void Reset();
@@ -25,6 +26,10 @@ namespace GekkoAddon::Core
 
 		uintptr_t RvaToAddress(uintptr_t rva) const;
 		uintptr_t SignatureAddress(uintptr_t rva) const;
+		const char* GameId() const;
+		uintptr_t GameAddress(const char* name) const;
+		uint64_t GetLobbyId() const;
+		void NoteNetPlayer(int side, bool local, uint64_t steamId) const;
 		bool ReadMemory(void* dst, uintptr_t address, size_t size) const;
 		bool WriteMemory(uintptr_t address, const void* src, size_t size) const;
 

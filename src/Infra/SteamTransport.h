@@ -11,9 +11,8 @@ namespace GekkoAddon::Infra
 		static constexpr int kNegotiationChannel = 0x474B;
 		static constexpr int kGekkoChannel = 0x474C;
 		static constexpr int kSpectatorChannel = 0x474D;
-		static constexpr const char* kLobbyGekkoKey = "uni2_gekkonet";
-		static constexpr const char* kLobbyModKey = "uni2im";
 
+		void UseGame(const GameProfile& game) override { m_game = &game; }
 		bool Initialize() override;
 
 		void PublishLobbyPresence(uint64_t lobbyId, bool enabled) override;
@@ -57,6 +56,7 @@ namespace GekkoAddon::Infra
 		static GekkoNetResult** AdapterReceive(int* length);
 		static void AdapterFree(void* dataPtr);
 
+		const GameProfile* m_game = &kUni2Profile;
 		bool m_ready = false;
 		uint64_t m_peer = 0;
 		uint64_t m_publishedLobby = 0;

@@ -12,6 +12,7 @@ namespace
 	constexpr int kSendUnreliableNoNagle = 1;
 	constexpr int kSendAutoRestartBrokenSession = 32;
 	constexpr int kSendFlags = kSendUnreliableNoNagle | kSendAutoRestartBrokenSession;
+	constexpr int kTakeBatch = 8;
 
 #pragma pack(push, 1)
 	struct SteamIdentity
@@ -231,6 +232,17 @@ namespace GekkoAddon::Infra
 			if (Receive(channel, discard, 8) == 0)
 				return;
 		}
+	}
+
+	bool SteamMessagesTransport::TakeAnyFrom(uint64_t peerSteamId, int channel) const
+	{
+		if (peerSteamId == 0)
+			return false;
+
+		ReceivedMessage messages[kTakeBatch];
+		const int count = Receive(channel, messages, kTakeBatch);
+		return std::any_of(messages, messages + count,
+			[peerSteamId](const ReceivedMessage& message) { return message.senderSteamId == peerSteamId; });
 	}
 
 	int SteamMessagesTransport::QueryPingMs(uint64_t peerSteamId) const

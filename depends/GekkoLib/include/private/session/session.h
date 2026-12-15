@@ -24,6 +24,7 @@ struct GekkoSession {
     virtual f32 LiveRttMs() { return 0.f; }
     virtual f32 LastRttSampleMs(u32* out_seq) { if (out_seq) *out_seq = 0; return 0.f; }
     virtual i32 ConfirmedFrame() { return -1; }
+    virtual bool ConfirmedInputs(i32 frame, u8* out_inputs) { return false; }
     virtual i32 SpectatorBufferedFrames() { return 0; }
     virtual void NetworkStats(i32 player, GekkoNetworkStats* stats) {}
     virtual void RollbackStats(GekkoRollbackStats* stats) { *stats = GekkoRollbackStats(); }

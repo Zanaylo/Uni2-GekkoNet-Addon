@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Core/InputHistory.h"
 #include "Infra/GgpoAbi.h"
 
 #include <gekkonet.h>
@@ -14,6 +15,8 @@ namespace GekkoAddon::Session
 
 	void ReadNetworkStats(GekkoSession* session, int actorHandle, int32_t& outPingMs, int32_t& outKbpsSent);
 	void ReadFrameAdvantage(GekkoSession* session, int32_t& outLocalBehind, int32_t& outRemoteBehind);
+
+	void RecordConfirmedInputs(GekkoSession* session, Core::InputHistory& history);
 
 	void CopyBoundedInputs(void* dst, size_t dstSize, const void* src, size_t srcLen);
 }

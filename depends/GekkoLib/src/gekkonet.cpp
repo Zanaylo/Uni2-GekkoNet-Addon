@@ -149,6 +149,11 @@ int gekko_confirmed_frame(GekkoSession* session)
     return session ? session->ConfirmedFrame() : -1;
 }
 
+bool gekko_confirmed_inputs(GekkoSession* session, int frame, void* out_inputs)
+{
+    return session && out_inputs && session->ConfirmedInputs(frame, (u8*)out_inputs);
+}
+
 int gekko_spectator_buffered_frames(GekkoSession* session)
 {
     return session->SpectatorBufferedFrames();

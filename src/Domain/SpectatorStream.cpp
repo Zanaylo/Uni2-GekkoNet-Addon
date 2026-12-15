@@ -214,6 +214,15 @@ namespace GekkoAddon::Domain
 			[steamId](const Viewer& v) { return v.steamId == steamId; }), m_viewers.end());
 	}
 
+	std::vector<uint64_t> SpectatorHostStream::ViewerIds() const
+	{
+		std::vector<uint64_t> ids;
+		ids.reserve(m_viewers.size());
+		for (const Viewer& v : m_viewers)
+			ids.push_back(v.steamId);
+		return ids;
+	}
+
 	bool SpectatorHostStream::OnPacket(const void* data, size_t size, uint64_t fromSteamId, uint32_t nowMs,
 		int confirmedFrame, std::vector<OutPacket>& outReplies)
 	{
@@ -273,6 +282,18 @@ namespace GekkoAddon::Domain
 		return false;
 	}
 
+	void SpectatorHostStream::RewindIfStalled(Viewer& viewer, uint32_t nowMs)
+	{
+		if (viewer.sentThrough <= viewer.ackedFrame || nowMs - viewer.lastProgressMs < kRewindTimeoutMs ||
+			nowMs - viewer.lastRewindMs < kRewindTimeoutMs)
+		{
+			return;
+		}
+
+		viewer.sentThrough = viewer.ackedFrame;
+		viewer.lastRewindMs = nowMs;
+	}
+
 	void SpectatorHostStream::Pump(const Core::InputHistory& history, int confirmedFrame, uint32_t nowMs,
 		std::vector<OutPacket>& outPackets)
 	{
@@ -284,12 +305,7 @@ namespace GekkoAddon::Domain
 
 		for (Viewer& v : m_viewers)
 		{
-			if (nowMs - v.lastProgressMs >= kRewindTimeoutMs && nowMs - v.lastRewindMs >= kRewindTimeoutMs &&
-				v.sentThrough > v.ackedFrame)
-			{
-				v.sentThrough = v.ackedFrame;
-				v.lastRewindMs = nowMs;
-			}
+			RewindIfStalled(v, nowMs);
 
 			const bool catchingUp = (confirmedFrame - v.ackedFrame) > SpectatorCodec::kMaxBatchFrames;
 			const uint32_t interval = catchingUp ? kCatchUpIntervalMs : kLiveIntervalMs;
@@ -297,7 +313,9 @@ namespace GekkoAddon::Domain
 				continue;
 
 			const int windowEnd = (std::min)(confirmedFrame, v.ackedFrame + kMaxWindowFrames);
-			const int startFrame = v.sentThrough + 1;
+			// Sending each live frame once froze a viewer for the whole rewind timeout on one lost packet
+			// (seen at 240 ms ping with 2-9% loss), so a live batch repeats everything not acknowledged yet.
+			const int startFrame = (catchingUp ? v.sentThrough : v.ackedFrame) + 1;
 			if (startFrame > windowEnd)
 				continue;
 

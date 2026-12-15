@@ -1,6 +1,6 @@
 # UNI2 GekkoNet Addon
 
-Native add-on for **UNDER NIGHT IN-BIRTH II Sys:Celes** (loaded via UNI2 Improvement Mod) that replaces UNI2's built-in GGPO backend with **GekkoNet** rollback netcode when both players have the add-on installed, with automatic fallback to vanilla GGPO otherwise.
+Native add-on for **UNDER NIGHT IN-BIRTH II Sys:Celes** (UNI2 Improvement Mod) and **MELTY BLOOD: TYPE LUMINA** (MBTL Improvement Mod) that replaces the game's built-in GGPO backend with **GekkoNet** rollback netcode when both players have the add-on installed, with automatic fallback to vanilla GGPO otherwise.
 
 ## Features
 
@@ -24,6 +24,10 @@ Found in the mod's Add-ons tab, stored in `Config\Mod.ini` under `[Addon.gekkone
 | Show status line | on | The line at the bottom right of the battle screen. |
 | Show notifications | on | Toast saying whether the match uses GekkoNet or GGPO. |
 
+## Games
+
+The same `GekkoNet.dll` runs on both games. It asks the mod which game it is in and where the game's functions are, so it needs MBTL Improvement Mod with add-on API 8 on MELTY BLOOD. UNI2 Improvement Mod needs no update.
+
 ## Building (Windows, x86 / Win32)
 
 Requires Visual Studio (MSVC x86 toolset) and CMake 3.24+.
@@ -43,4 +47,5 @@ Copy `addon.ini` and `bin\Release\GekkoNet.dll` into:
 
 ```text
 <UNI2 install folder>\UNI2-IM\Addons\GekkoNet\
+<MELTY BLOOD install folder>\MBTL-IM\Addons\GekkoNet\
 ```

@@ -11,6 +11,7 @@
 #include "Domain/SpectatorStream.h"
 #include "Infra/Clock.h"
 #include "Infra/LoopbackTransport.h"
+#include "Session/GekkoHelpers.h"
 #include "Session/LoopbackPeer.h"
 
 #include <gekkonet.h>
@@ -127,6 +128,7 @@ namespace
 		uint64_t phaseWasteSumUs = 0;
 		uint64_t phaseSamples = 0;
 		std::map<int, uint32_t> confirmedChecksums;
+		std::map<int, std::vector<uint8_t>> playedInputs;
 
 		std::vector<GekkoSim::SimPacket> inbox;
 		std::vector<GekkoNetResult> results;
@@ -245,6 +247,18 @@ namespace
 		gekko_set_disconnect_timeout(node.session, 15000);
 	}
 
+	void PollPeer(PeerNode& node, int64_t nowUs)
+	{
+		if (!node.running)
+			return;
+
+		node.nowUs = nowUs;
+		g_activeNode = &node;
+		gekko_set_tick_time_us(node.session, nowUs);
+		gekko_network_poll(node.session);
+		g_activeNode = nullptr;
+	}
+
 	void StepPeer(PeerNode& node, int64_t nowUs)
 	{
 		node.nowUs = nowUs;
@@ -309,7 +323,9 @@ namespace
 
 		int count = 0;
 		GekkoGameEvent** events = gekko_update_session(node.session, &count);
+		GekkoAddon::Session::RecordConfirmedInputs(node.session, node.history);
 		bool advancedLive = false;
+		bool realFrameSeen = false;
 
 		for (int i = 0; i < count; ++i)
 		{
@@ -330,8 +346,9 @@ namespace
 			{
 				node.state.Step(ev->data.adv.inputs);
 				++node.advanceCalls;
-				if (node.history.IsAllocated())
-					node.history.Record(ev->data.adv.frame, ev->data.adv.inputs, 32);
+				if (ev->data.adv.rolling_back || !realFrameSeen)
+					node.playedInputs[ev->data.adv.frame].assign(ev->data.adv.inputs, ev->data.adv.inputs + 32);
+				realFrameSeen = realFrameSeen || !ev->data.adv.rolling_back;
 
 				if (!ev->data.adv.rolling_back && !ev->data.adv.running_ahead)
 				{
@@ -455,6 +472,109 @@ namespace
 		return out;
 	}
 
+	struct StreamedInputs
+	{
+		int checked = 0;
+		int wrong = 0;
+		uint32_t rollbacks = 0;
+	};
+
+	void StreamConfirmedInputs(PeerNode& host, std::map<int, std::vector<uint8_t>>& streamed)
+	{
+		GekkoAddon::Session::RecordConfirmedInputs(host.session, host.history);
+		const int confirmed = host.history.MaxRecordedFrame();
+		for (int frame = static_cast<int>(streamed.size()); frame <= confirmed; ++frame)
+		{
+			uint8_t inputs[GekkoAddon::Core::kTotalInputBytes] = {};
+			if (!host.history.Read(frame, confirmed, inputs))
+				return;
+
+			streamed[frame].assign(inputs, inputs + sizeof(inputs));
+		}
+	}
+
+	StreamedInputs RunSpectatorInputScenario(const GekkoSim::WireProfile& profile, int runahead, int totalFrames)
+	{
+		GekkoSim::SimulatedWire wire;
+		wire.Reset(profile);
+
+		const double rttMs = (profile.aToB.oneWayUs + profile.bToA.oneWayUs) / 1000.0;
+		PeerConfig cfg;
+		cfg.inputDelay = 1;
+		cfg.runahead = runahead;
+		cfg.saveStride = 3;
+
+		PeerNode a;
+		PeerNode b;
+		InitPeer(a, kPeerAId, kPeerBId, wire, cfg, rttMs, 0.0, 0.0, true);
+		InitPeer(b, kPeerBId, kPeerAId, wire, cfg, rttMs, 0.0, 4000.0, false);
+
+		std::map<int, std::vector<uint8_t>> streamed;
+		const int64_t maxTimeUs = static_cast<int64_t>(totalFrames + 900) * kFrameUs;
+
+		while (a.liveFrames < totalFrames || b.liveFrames < totalFrames)
+		{
+			const bool stepA = a.nextTickUs <= b.nextTickUs;
+			PeerNode& next = stepA ? a : b;
+			const int64_t nowUs = next.nextTickUs;
+			if (nowUs > maxTimeUs)
+				break;
+
+			// UNI2 calls DoPoll on its own before AddLocalInput; the relay to the spectators runs in that gap.
+			PollPeer(next, nowUs);
+			if (stepA)
+				StreamConfirmedInputs(a, streamed);
+
+			StepPeer(next, nowUs);
+			next.tickAccumUs += next.framePeriodUs;
+			next.nextTickUs = static_cast<int64_t>(std::llround(next.tickAccumUs));
+		}
+
+		StreamedInputs out;
+		for (const auto& [frame, inputs] : streamed)
+		{
+			const auto played = a.playedInputs.find(frame);
+			if (played == a.playedInputs.end())
+				continue;
+
+			++out.checked;
+			if (played->second != inputs)
+				++out.wrong;
+		}
+
+		GekkoRollbackStats rollbacks = {};
+		gekko_rollback_stats(a.session, &rollbacks);
+		out.rollbacks = rollbacks.total_count;
+
+		gekko_destroy(&a.session);
+		gekko_destroy(&b.session);
+		return out;
+	}
+
+	bool RunSpectatorInputIntegrityTest()
+	{
+		constexpr int kFrames = 3600;
+		bool ok = true;
+
+		for (const double oneWayUs : { 25000.0, 60000.0, 100000.0 })
+		{
+			GekkoSim::WireProfile profile;
+			profile.name = "SpectatorInputs";
+			profile.aToB = { oneWayUs, 4000.0, 0.01, 0.3, 0.01, 30000.0 };
+			profile.bToA = profile.aToB;
+
+			for (const int runahead : { 0, 1, 2 })
+			{
+				const StreamedInputs result = RunSpectatorInputScenario(profile, runahead, kFrames);
+				printf("SpectatorInputs(rtt=%.0f ms, runahead=%d): checked=%d, wrong=%d, host rollbacks=%u\n",
+					oneWayUs * 2.0 / 1000.0, runahead, result.checked, result.wrong, result.rollbacks);
+				ok = ok && result.wrong == 0 && result.checked >= kFrames - 60 && result.rollbacks > 0;
+			}
+		}
+
+		return ok;
+	}
+
 	bool RunLateSpectatorScenario(int joinFrame, int totalFrames)
 	{
 		GekkoSim::WireProfile matchProfile;
@@ -518,7 +638,7 @@ namespace
 				continue;
 
 			const uint32_t nowMs = static_cast<uint32_t>(nowUs / 1000);
-			const int confirmed = (std::min)(gekko_confirmed_frame(a.session), a.history.MaxRecordedFrame());
+			const int confirmed = a.history.MaxRecordedFrame();
 			while (refNextFrame <= confirmed)
 			{
 				uint8_t in32[32] = {};
@@ -961,6 +1081,10 @@ int main()
 	if (!RunLateSpectatorScenario(1800, 3600))
 		++failures;
 	if (!RunLateSpectatorScenario(5400, 6200))
+		++failures;
+
+	printf("\n--- Spectator Input Integrity Under Rollback And Runahead ---\n");
+	if (!RunSpectatorInputIntegrityTest())
 		++failures;
 
 	printf("\n--- Dynamic SaveStride Transition Safety ---\n");

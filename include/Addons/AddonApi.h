@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#define UNI2_ADDON_API_VERSION 7u
+#define UNI2_ADDON_API_VERSION 8u
 #define UNI2_ADDON_INIT_EXPORT "UNI2_AddonInit"
 #define UNI2_ADDON_SHUTDOWN_EXPORT "UNI2_AddonShutdown"
 
@@ -66,6 +66,19 @@ enum Uni2TextAlign
 };
 
 #define UNI2_GAME_FONT_CURRENT (-1)
+
+#define UNI2_GAME_ID_UNI2 "uni2"
+#define UNI2_GAME_ID_MBTL "mbtl"
+
+#define UNI2_ADDRESS_START_SESSION "ggpo.start_session"
+#define UNI2_ADDRESS_PEER2PEER_CTOR "ggpo.peer2peer_ctor"
+#define UNI2_ADDRESS_OPERATOR_DELETE_SIZED "crt.operator_delete_sized"
+#define UNI2_ADDRESS_SERIALIZE_STATE "battle.serialize_state"
+#define UNI2_ADDRESS_GGPO_SESSION "ggpo.session"
+#define UNI2_ADDRESS_SAVED_FRAMES "ggpo.saved_frames"
+#define UNI2_ADDRESS_NETPLAY_FRAME "netplay.frame"
+#define UNI2_ADDRESS_NETPLAY_SIM_FRAME "netplay.sim_frame"
+#define UNI2_ADDRESS_SOUND_ROLLBACK "sound.rollback_active"
 
 enum Uni2SpectateState
 {
@@ -206,6 +219,11 @@ struct Uni2AddonHost
 	bool (__stdcall* getDisplayTimingInfo)(double* outRefreshHz, int* outRefreshesPerFrame);
 	void (__stdcall* setDisplayPhaseOffsetNs)(int64_t offsetNs);
 	int (__stdcall* getRoundIndex)();
+
+	const char* (__stdcall* getGameId)();
+	uintptr_t (__stdcall* getGameAddress)(const char* name);
+	uint64_t (__stdcall* getLobbyId)();
+	void (__stdcall* noteNetPlayer)(int side, bool local, uint64_t steamId);
 };
 
 typedef bool (__stdcall* Uni2AddonInitFn)(const Uni2AddonHost* host, const char* addonDir);

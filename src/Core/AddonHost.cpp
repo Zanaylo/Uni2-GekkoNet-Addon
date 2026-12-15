@@ -5,6 +5,25 @@
 #include <cstdio>
 #include <cstring>
 
+namespace
+{
+	size_t HostBytesOf(uint32_t apiVersion)
+	{
+		using GekkoAddon::Core::AddonHost;
+
+		if (apiVersion >= AddonHost::kGameIdApiVersion)
+			return sizeof(Uni2AddonHost);
+
+		if (apiVersion >= AddonHost::kTimingApiVersion)
+			return offsetof(Uni2AddonHost, getGameId);
+
+		if (apiVersion >= AddonHost::kGameTextApiVersion)
+			return offsetof(Uni2AddonHost, getDisplayTimingInfo);
+
+		return offsetof(Uni2AddonHost, drawGameText);
+	}
+}
+
 namespace GekkoAddon::Core
 {
 	AddonHost& AddonHost::Instance()
@@ -19,12 +38,7 @@ namespace GekkoAddon::Core
 			return false;
 
 		m_host = {};
-		const size_t copyBytes = host->apiVersion >= kTimingApiVersion
-			? sizeof(Uni2AddonHost)
-			: host->apiVersion >= kGameTextApiVersion
-				? offsetof(Uni2AddonHost, getDisplayTimingInfo)
-				: offsetof(Uni2AddonHost, drawGameText);
-		std::memcpy(&m_host, host, copyBytes);
+		std::memcpy(&m_host, host, HostBytesOf(host->apiVersion));
 		m_bound = true;
 		return true;
 	}
@@ -75,6 +89,36 @@ namespace GekkoAddon::Core
 			return 0;
 
 		return m_host.signatureAddress(rva);
+	}
+
+	const char* AddonHost::GameId() const
+	{
+		if (!m_bound || m_host.getGameId == nullptr)
+			return UNI2_GAME_ID_UNI2;
+
+		return m_host.getGameId();
+	}
+
+	uintptr_t AddonHost::GameAddress(const char* name) const
+	{
+		if (!m_bound || m_host.getGameAddress == nullptr)
+			return 0;
+
+		return m_host.getGameAddress(name);
+	}
+
+	uint64_t AddonHost::GetLobbyId() const
+	{
+		if (!m_bound || m_host.getLobbyId == nullptr)
+			return 0;
+
+		return m_host.getLobbyId();
+	}
+
+	void AddonHost::NoteNetPlayer(int side, bool local, uint64_t steamId) const
+	{
+		if (m_bound && m_host.noteNetPlayer != nullptr)
+			m_host.noteNetPlayer(side, local, steamId);
 	}
 
 	bool AddonHost::ReadMemory(void* dst, uintptr_t address, size_t size) const

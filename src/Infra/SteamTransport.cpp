@@ -119,19 +119,6 @@ namespace
 		}
 	}
 
-	bool SafeHasPacket(void* net, int channel)
-	{
-		__try
-		{
-			uint32_t available = 0;
-			return g_isAvailable(net, &available, channel) && available > 0;
-		}
-		__except (EXCEPTION_EXECUTE_HANDLER)
-		{
-			return false;
-		}
-	}
-
 	void SafePopPacket(void* net, void* buffer, uint32_t capacity, int channel, bool& outHadPacket, bool& outReadOk,
 		uint32_t& outAvail, uint32_t& outGot, uint64_t& outSender)
 	{
@@ -217,7 +204,7 @@ namespace GekkoAddon::Infra
 		if (matchmaking == nullptr)
 			return;
 
-		if (SafeSetLobbyMemberData(matchmaking, lobbyId, kLobbyGekkoKey, enabled ? "1" : "0"))
+		if (SafeSetLobbyMemberData(matchmaking, lobbyId, m_game->lobbyGekkoKey, enabled ? "1" : "0"))
 			m_publishedState = desired;
 	}
 
@@ -232,7 +219,8 @@ namespace GekkoAddon::Infra
 
 		const char* gekkoVal = nullptr;
 		const char* modVal = nullptr;
-		if (!SafeGetLobbyFlags(matchmaking, lobbyId, peerSteamId, kLobbyGekkoKey, kLobbyModKey, gekkoVal, modVal))
+		if (!SafeGetLobbyFlags(matchmaking, lobbyId, peerSteamId, m_game->lobbyGekkoKey, m_game->lobbyModKey,
+			gekkoVal, modVal))
 			return Domain::LobbyPeerKnowledge::Unknown;
 
 		if (gekkoVal != nullptr && strcmp(gekkoVal, "1") == 0)
@@ -394,11 +382,26 @@ namespace GekkoAddon::Infra
 
 	bool SteamTransport::HasGgpoTraffic()
 	{
-		if (!Initialize())
+		if (!Initialize() || m_peer == 0)
 			return false;
 
-		void* const net = SafeCallAccessor(g_netAccessor);
-		return net != nullptr && SafeHasPacket(net, kGgpoChannel);
+		uint8_t discard[kMaxPacketBytes] = {};
+		uint32_t size = 0;
+		uint64_t sender = 0;
+		bool usable = false;
+
+		// Only the match opponent's channel 1 traffic may trigger GGPO fallback; spectators'
+		// transient SpectatorBackend startup packets arrive on channel 1 from other Steam IDs.
+		for (int n = 0; n < kMaxDrainPerPoll; ++n)
+		{
+			if (!PopChannel(discard, sizeof(discard), size, sender, usable, kGgpoChannel))
+				return false;
+
+			if (usable && sender == m_peer)
+				return true;
+		}
+
+		return false;
 	}
 
 	GekkoNetAdapter* SteamTransport::Adapter()

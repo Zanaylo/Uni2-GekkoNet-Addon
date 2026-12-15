@@ -10,6 +10,7 @@ namespace GekkoAddon::Infra
 	class DualPathTransport final : public ITransport
 	{
 	public:
+		void UseGame(const GameProfile& game) override;
 		bool Initialize() override;
 
 		void PublishLobbyPresence(uint64_t lobbyId, bool enabled) override;
@@ -59,6 +60,9 @@ namespace GekkoAddon::Infra
 		}
 		bool UseEnvelope() const { return m_mode == Core::TransportMode::Dual; }
 
+		bool ReceiveNegotiationMessage(Domain::WirePacket& outPacket, uint64_t& outSender);
+
+		GgpoWire m_ggpoWire = GgpoWire::LegacyP2P;
 		bool m_ready = false;
 		uint64_t m_peer = 0;
 		Core::TransportMode m_mode = Core::TransportMode::Dual;

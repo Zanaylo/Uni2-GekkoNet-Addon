@@ -994,6 +994,21 @@ i32 Gekko::GameSession::ConfirmedFrame()
     return (i32)GetConfirmedFrame();
 }
 
+bool Gekko::GameSession::ConfirmedInputs(i32 frame, u8* out_inputs)
+{
+    if (frame < 0 || frame > GetConfirmedFrame()) {
+        return false;
+    }
+
+    std::unique_ptr<u8[]> inputs;
+    if (!_sync.GetSpectatorInputs(inputs, frame)) {
+        return false;
+    }
+
+    std::memcpy(out_inputs, inputs.get(), (size_t)_config.input_size * _config.num_players);
+    return true;
+}
+
 bool Gekko::GameSession::ShouldStallAdvance()
 {
     // while the claims for a disconnected player are settling a peer may still

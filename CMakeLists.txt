@@ -54,7 +54,10 @@ set(GEKKONET_DLL_SOURCES
     src/Core/ConfigReader.cpp
     src/Infra/Clock.cpp
     src/Infra/DualPathTransport.cpp
+    src/Infra/GameBinding.cpp
     src/Infra/GameMemory.cpp
+    src/Infra/GameProfile.cpp
+    src/Infra/GgpoPlayers.cpp
     src/Infra/SteamMessagesTransport.cpp
     src/Infra/SteamTransport.cpp
     src/Session/GekkoHelpers.cpp
@@ -105,6 +108,8 @@ set_target_properties(GekkoNet PROPERTIES
 # --- Unit Tests (pure Core/Domain modules) ---
 add_executable(GekkoNetTests
     tests/UnitTests.cpp
+    src/Infra/GameProfile.cpp
+    src/Infra/GgpoPlayers.cpp
     ${GEKKONET_DOMAIN_SOURCES}
 )
 
@@ -121,6 +126,7 @@ add_executable(GekkoNetSimTests
     tests/SimBenchmark.cpp
     src/Infra/Clock.cpp
     src/Infra/LoopbackTransport.cpp
+    src/Session/GekkoHelpers.cpp
     src/Session/LoopbackPeer.cpp
     ${GEKKONET_DOMAIN_SOURCES}
 )

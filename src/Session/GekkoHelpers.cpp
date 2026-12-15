@@ -74,6 +74,22 @@ namespace GekkoAddon::Session
 		outRemoteBehind = ahead > 0.0f ? static_cast<int32_t>(std::lround(ahead)) : 0;
 	}
 
+	void RecordConfirmedInputs(GekkoSession* session, Core::InputHistory& history)
+	{
+		if (session == nullptr || !history.IsAllocated())
+			return;
+
+		const int confirmed = gekko_confirmed_frame(session);
+		uint8_t inputs[Core::kTotalInputBytes] = {};
+		for (int frame = history.MaxRecordedFrame() + 1; frame <= confirmed; ++frame)
+		{
+			if (!gekko_confirmed_inputs(session, frame, inputs))
+				return;
+
+			history.Record(frame, inputs, sizeof(inputs));
+		}
+	}
+
 	void CopyBoundedInputs(void* dst, size_t dstSize, const void* src, size_t srcLen)
 	{
 		if (dst == nullptr || dstSize == 0)

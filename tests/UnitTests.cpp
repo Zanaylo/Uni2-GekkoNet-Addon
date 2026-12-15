@@ -15,6 +15,8 @@
 #include "Domain/SoundRewind.h"
 #include "Domain/SpectatorStream.h"
 #include "Domain/StreamingQuantile.h"
+#include "Infra/GameProfile.h"
+#include "Infra/GgpoPlayers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -457,6 +459,104 @@ namespace
 
 		// Assert
 		EXPECT(proto.Mode() == BackendMode::Negotiating);
+	}
+
+	void TestGameProfiles()
+	{
+		using namespace GekkoAddon::Infra;
+
+		EXPECT(FindGameProfile("uni2") == &kUni2Profile);
+		EXPECT(FindGameProfile("mbtl") == &kMbtlProfile);
+		EXPECT(FindGameProfile("other") == nullptr);
+		EXPECT(FindGameProfile(nullptr) == nullptr);
+
+		EXPECT(!kUni2Profile.addPlayerTakesSteamId);
+		EXPECT(kUni2Profile.ggpoWire == GgpoWire::LegacyP2P);
+		EXPECT(kUni2Profile.description.remoteSteamId == 0x5c);
+		EXPECT(kUni2Profile.description.spectatorSteamId == 0x44);
+		EXPECT(kUni2Profile.description.spectatorCount == 0x278);
+
+		EXPECT(kMbtlProfile.addPlayerTakesSteamId);
+		EXPECT(kMbtlProfile.ggpoWire == GgpoWire::NetworkingMessages);
+		EXPECT(kMbtlProfile.description.remoteSteamId == 0x18);
+		EXPECT(kMbtlProfile.description.spectatorSteamId == 0x00);
+		EXPECT(kMbtlProfile.description.spectatorCount == 0x22c);
+		EXPECT(strcmp(kMbtlProfile.lobbyGekkoKey, kUni2Profile.lobbyGekkoKey) != 0);
+	}
+
+	void TestMbtlPlayerRoundTrip()
+	{
+		using namespace GekkoAddon::Infra;
+
+		MbtlGgpoPlayer source = {};
+		source.size = sizeof(source);
+		source.type = kGgpoPlayerTypeRemote;
+		source.playerNum = 2;
+		strcpy_s(source.ipAddress, "127.0.0.1");
+		source.port = 0xe4a;
+
+		const GgpoPlayer player = ToGgpoPlayer(source, &kSteamB);
+		EXPECT(player.size == static_cast<int32_t>(sizeof(GgpoPlayer)));
+		EXPECT(player.type == kGgpoPlayerTypeRemote);
+		EXPECT(player.playerNum == 2);
+		EXPECT(strcmp(player.ipAddress, "127.0.0.1") == 0);
+		EXPECT(player.port == 0xe4a);
+		EXPECT(SteamIdOf(player) == kSteamB);
+
+		const MbtlGgpoPlayer back = ToMbtlPlayer(player);
+		EXPECT(memcmp(&back, &source, sizeof(back)) == 0);
+		EXPECT(SteamIdOf(ToGgpoPlayer(source, nullptr)) == 0);
+	}
+
+	struct FakeSession
+	{
+		const void* vtable = nullptr;
+		GekkoAddon::Infra::GgpoPlayer uni2 = {};
+		GekkoAddon::Infra::MbtlGgpoPlayer mbtl = {};
+		uint64_t steamId = 0;
+	};
+
+	int __fastcall FakeAddPlayer(void* self, void*, const GekkoAddon::Infra::GgpoPlayer* player, int* handle)
+	{
+		static_cast<FakeSession*>(self)->uni2 = *player;
+		*handle = 1;
+		return 0;
+	}
+
+	int __fastcall FakeAddPlayerWithSteamId(void* self, void*, const GekkoAddon::Infra::MbtlGgpoPlayer* player,
+		int* handle, const uint64_t* steamId)
+	{
+		static_cast<FakeSession*>(self)->mbtl = *player;
+		static_cast<FakeSession*>(self)->steamId = *steamId;
+		*handle = 2;
+		return 0;
+	}
+
+	void TestAddPlayerUsesTheGamesSignature()
+	{
+		using namespace GekkoAddon::Infra;
+
+		GgpoPlayer player = {};
+		player.type = kGgpoPlayerTypeRemote;
+		player.playerNum = 2;
+		player.steamLow = static_cast<uint32_t>(kSteamA);
+		player.steamHigh = static_cast<uint32_t>(kSteamA >> 32);
+
+		GgpoSessionVTable uni2Table = {};
+		uni2Table.addPlayer = &FakeAddPlayer;
+		FakeSession uni2Session;
+		uni2Session.vtable = &uni2Table;
+		int handle = 0;
+		EXPECT(AddPlayerToSession(&uni2Session, player, false, &handle) == 0);
+		EXPECT(handle == 1 && SteamIdOf(uni2Session.uni2) == kSteamA);
+
+		GgpoSessionVTableWithSteamId mbtlTable = {};
+		mbtlTable.addPlayer = &FakeAddPlayerWithSteamId;
+		FakeSession mbtlSession;
+		mbtlSession.vtable = &mbtlTable;
+		EXPECT(AddPlayerToSession(&mbtlSession, player, true, &handle) == 0);
+		EXPECT(handle == 2 && mbtlSession.steamId == kSteamA);
+		EXPECT(mbtlSession.mbtl.playerNum == 2 && mbtlSession.mbtl.size == 0x30);
 	}
 
 	void TestNegotiationAnswersPingAndLateCommit()
@@ -1538,6 +1638,156 @@ namespace
 		EXPECT(!viewer.OnPacket(pktAliased.data(), pktAliased.size(), kSteamA));
 		EXPECT(viewer.ContiguousFrame() == 0);
 	}
+
+	struct TimedPacket
+	{
+		uint32_t deliverAtMs = 0;
+		std::vector<uint8_t> bytes;
+	};
+
+	struct LiveSpectateResult
+	{
+		int longestFreezeFrames = 0;
+		int playedFrames = 0;
+		int wrongInputs = 0;
+		double bytesPerSecond = 0.0;
+	};
+
+	LiveSpectateResult RunLiveSpectate(uint32_t oneWayMs, bool (*dropBatch)(int batchIndex))
+	{
+		constexpr int kFrames = 3600;
+		constexpr int kFrameUs = 16667;
+
+		GekkoAddon::Core::InputHistory history;
+		history.Allocate();
+		GekkoAddon::Domain::SpectatorHostStream host;
+		GekkoAddon::Domain::SpectatorViewerBuffer viewer;
+		host.Reset(kSteamA);
+		viewer.Reset(kSteamB);
+		host.AddViewer(kSteamB, 1);
+
+		std::vector<TimedPacket> toViewer;
+		std::vector<TimedPacket> toHost;
+		std::vector<GekkoAddon::Domain::SpectatorHostStream::OutPacket> out;
+		LiveSpectateResult result;
+		int batchIndex = 0;
+		int freeze = 0;
+
+		for (int f = 0; f < kFrames; ++f)
+		{
+			const uint32_t nowMs = 1 + static_cast<uint32_t>(static_cast<int64_t>(f) * kFrameUs / 1000);
+			uint8_t row[GekkoAddon::Core::kTotalInputBytes] = {};
+			row[0] = static_cast<uint8_t>((f / 5) % 9);
+			row[1] = (f % 7 == 0) ? 1 : 0;
+			row[16] = static_cast<uint8_t>((f / 4) % 9);
+			row[17] = (f % 11 == 0) ? 2 : 0;
+			history.Record(f, row, sizeof(row));
+
+			for (const TimedPacket& ack : toHost)
+			{
+				if (ack.deliverAtMs == nowMs || (ack.deliverAtMs < nowMs && ack.deliverAtMs + 17 > nowMs))
+					host.OnPacket(ack.bytes.data(), ack.bytes.size(), kSteamB, nowMs, f, out);
+			}
+
+			out.clear();
+			host.Pump(history, f, nowMs, out);
+			for (const auto& pkt : out)
+			{
+				if (!dropBatch(batchIndex++))
+					toViewer.push_back({ nowMs + oneWayMs, pkt.bytes });
+			}
+
+			for (const TimedPacket& pkt : toViewer)
+			{
+				if (pkt.deliverAtMs <= nowMs && pkt.deliverAtMs + 17 > nowMs)
+					viewer.OnPacket(pkt.bytes.data(), pkt.bytes.size(), kSteamA);
+			}
+
+			GekkoAddon::Domain::SpectatorHeader ack = {};
+			if (viewer.BuildAckIfDue(nowMs, ack))
+			{
+				const auto* const bytes = reinterpret_cast<const uint8_t*>(&ack);
+				toHost.push_back({ nowMs + oneWayMs, std::vector<uint8_t>(bytes, bytes + sizeof(ack)) });
+			}
+
+			uint8_t played[GekkoAddon::Core::kTotalInputBytes] = {};
+			uint8_t expected[GekkoAddon::Core::kTotalInputBytes] = {};
+			const int steps = viewer.ShouldCatchUp() ? 3 : 1;
+			bool advanced = false;
+			for (int s = 0; s < steps; ++s)
+			{
+				int frame = -1;
+				if (!viewer.PopNextFrame(played, frame))
+					break;
+
+				advanced = true;
+				++result.playedFrames;
+				if (!history.Read(frame, f, expected) || std::memcmp(expected, played, sizeof(expected)) != 0)
+					++result.wrongInputs;
+			}
+
+			freeze = advanced || result.playedFrames == 0 ? 0 : freeze + 1;
+			result.longestFreezeFrames = (std::max)(result.longestFreezeFrames, freeze);
+		}
+
+		result.bytesPerSecond = static_cast<double>(host.BytesSent()) / (kFrames / 60.0);
+		return result;
+	}
+
+	void TestSpectatorLostBatchDoesNotFreezeTheViewer()
+	{
+		constexpr int kMaxFreezeFrames = 12;
+		constexpr double kMaxBytesPerSecond = 12000.0;
+
+		for (const uint32_t oneWayMs : { 25u, 60u, 120u })
+		{
+			const LiveSpectateResult clean = RunLiveSpectate(oneWayMs, [](int) { return false; });
+			EXPECT(clean.longestFreezeFrames <= 3);
+
+			const LiveSpectateResult single = RunLiveSpectate(oneWayMs, [](int i) { return i % 40 == 20; });
+			EXPECT(single.longestFreezeFrames <= kMaxFreezeFrames);
+
+			const LiveSpectateResult burst = RunLiveSpectate(oneWayMs, [](int i) { return i % 60 == 20 || i % 60 == 21; });
+			EXPECT(burst.longestFreezeFrames <= kMaxFreezeFrames);
+
+			for (const LiveSpectateResult& result : { clean, single, burst })
+			{
+				EXPECT(result.wrongInputs == 0);
+				EXPECT(result.playedFrames >= 3500);
+				EXPECT(result.bytesPerSecond <= kMaxBytesPerSecond);
+			}
+
+			printf("LiveSpectate(one way %u ms): freeze clean=%d single=%d burst=%d frames, %.0f B/s\n", oneWayMs,
+				clean.longestFreezeFrames, single.longestFreezeFrames, burst.longestFreezeFrames, clean.bytesPerSecond);
+		}
+	}
+
+	void TestSpectatorHostViewerIdsIncludesLateJoiners()
+	{
+		constexpr uint64_t kSteamC = 76561198000000003ull;
+
+		GekkoAddon::Domain::SpectatorHostStream host;
+		host.Reset(kSteamA);
+		host.AddViewer(kSteamB, 100);
+
+		const GekkoAddon::Domain::SpectatorHeader lateJoin =
+			GekkoAddon::Domain::SpectatorCodec::MakeControl(
+				GekkoAddon::Domain::SpectatorPacketKind::JoinRequest, kSteamC, 0);
+		std::vector<GekkoAddon::Domain::SpectatorHostStream::OutPacket> out;
+		EXPECT(host.OnPacket(&lateJoin, sizeof(lateJoin), kSteamC, 500, 600, out));
+
+		const std::vector<uint64_t> ids = host.ViewerIds();
+		EXPECT(ids.size() == 2);
+		EXPECT(std::find(ids.begin(), ids.end(), kSteamB) != ids.end());
+		EXPECT(std::find(ids.begin(), ids.end(), kSteamC) != ids.end());
+
+		const GekkoAddon::Domain::SpectatorHeader leave =
+			GekkoAddon::Domain::SpectatorCodec::MakeControl(
+				GekkoAddon::Domain::SpectatorPacketKind::Leave, kSteamC, 600);
+		EXPECT(host.OnPacket(&leave, sizeof(leave), kSteamC, 600, 600, out));
+		const std::vector<uint64_t> afterLeave = host.ViewerIds();
+		EXPECT(afterLeave.size() == 1 && afterLeave[0] == kSteamB);
+	}
 }
 
 int main()
@@ -1562,6 +1812,9 @@ int main()
 	TestNegotiationGoesQuietAfterHandshake();
 	TestNegotiationRejectsOtherVersionsAndDecline();
 	TestNegotiationIgnoresStrangers();
+	TestGameProfiles();
+	TestMbtlPlayerRoundTrip();
+	TestAddPlayerUsesTheGamesSignature();
 	TestNegotiationAnswersPingAndLateCommit();
 	TestNegotiationDropsImplausiblePong();
 	TestParseWirePacket();
@@ -1590,6 +1843,8 @@ int main()
 	TestNegotiationClampsHostileCommitLink();
 	TestPacingPolicyClampsHostileRtt();
 	TestSpectatorHardeningChecks();
+	TestSpectatorHostViewerIdsIncludesLateJoiners();
+	TestSpectatorLostBatchDoesNotFreezeTheViewer();
 
 	printf("UnitTests: %d checks, %d failure(s)\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;

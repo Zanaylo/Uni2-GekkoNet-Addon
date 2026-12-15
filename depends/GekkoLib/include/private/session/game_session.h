@@ -55,6 +55,8 @@ namespace Gekko {
 
         i32 ConfirmedFrame() override;
 
+        bool ConfirmedInputs(i32 frame, u8* out_inputs) override;
+
         void NetworkStats(i32 player, GekkoNetworkStats* stats) override;
 
         void RollbackStats(GekkoRollbackStats* stats) override;

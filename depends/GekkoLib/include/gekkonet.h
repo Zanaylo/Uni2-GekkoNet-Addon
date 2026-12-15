@@ -264,6 +264,10 @@ GEKKONET_API float gekko_last_rtt_sample_ms(GekkoSession* session, unsigned int*
 // highest frame confirmed across all active players, or -1 before frame 0 is confirmed.
 GEKKONET_API int gekko_confirmed_frame(GekkoSession* session);
 
+// copies the received inputs of every player for a confirmed frame, never a prediction.
+// false when the frame is not confirmed yet or already left the input buffer.
+GEKKONET_API bool gekko_confirmed_inputs(GekkoSession* session, int frame, void* out_inputs);
+
 // spectator sessions: received frames not played yet. 0 for other sessions.
 GEKKONET_API int gekko_spectator_buffered_frames(GekkoSession* session);
 

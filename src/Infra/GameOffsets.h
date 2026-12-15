@@ -75,3 +75,13 @@ namespace GekkoAddon::Infra::GameOffsets
 	constexpr size_t kPeer2PeerAllocationBytes = 0x5d890;
 	constexpr size_t kSpectatorBackendAllocationBytes = 0x2f2c4;
 }
+
+namespace GekkoAddon::Infra::MbtlOffsets
+{
+	constexpr uintptr_t kDescRemoteSteamId = 0x18;
+	constexpr uintptr_t kDescSpectatorSteamId = 0x00;
+	constexpr uintptr_t kDescSpectatorCount = 0x22c;
+
+	constexpr size_t kPeer2PeerAllocationBytes = 0x4ba90;
+	constexpr size_t kSpectatorBackendAllocationBytes = 0x34d4;
+}

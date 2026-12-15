@@ -3,6 +3,7 @@
 #include "Domain/PacingPolicy.h"
 #include "Infra/Clock.h"
 #include "Infra/GameMemory.h"
+#include "Infra/GgpoPlayers.h"
 #include "Session/GekkoHelpers.h"
 
 #include <algorithm>
@@ -15,6 +16,8 @@ namespace
 	constexpr int kStrideReevalFrames = 180;
 	constexpr int kMaxNegotiationPacketsPerPoll = 16;
 	constexpr int kMaxSpectatorPacketsPerPoll = 32;
+	// Leave travels unreliably and the session is gone right after; a viewer that misses it waits out its 15 s timeout.
+	constexpr int kLeaveRepeats = 3;
 
 	const char* TransportModeText(GekkoAddon::Core::TransportMode mode)
 	{
@@ -32,24 +35,40 @@ namespace
 
 namespace GekkoAddon::Session
 {
-	const Infra::GgpoSessionVTable HybridSession::kVTable = {
-		&HybridSession::ThunkDtor,
-		&HybridSession::ThunkDoPoll,
-		&HybridSession::ThunkAddPlayer,
-		&HybridSession::ThunkAddLocalInput,
-		&HybridSession::ThunkSyncInput,
-		&HybridSession::ThunkIncrementFrame,
-		&HybridSession::ThunkChat,
-		&HybridSession::ThunkDisconnectPlayer,
-		&HybridSession::ThunkGetNetworkStats,
-		&HybridSession::ThunkLogv,
-		&HybridSession::ThunkSetFrameDelay,
-		&HybridSession::ThunkSetDisconnectTimeout,
-		&HybridSession::ThunkSetDisconnectNotifyStart,
-		&HybridSession::ThunkSetExtraTimeout,
-		&HybridSession::ThunkIsSynchronizing,
-		&HybridSession::ThunkOnLoopPoll
-	};
+	template <typename AddPlayer>
+	constexpr Infra::SessionVTableOf<AddPlayer> HybridSession::MakeVTable(AddPlayer addPlayer)
+	{
+		return {
+			&HybridSession::ThunkDtor,
+			&HybridSession::ThunkDoPoll,
+			addPlayer,
+			&HybridSession::ThunkAddLocalInput,
+			&HybridSession::ThunkSyncInput,
+			&HybridSession::ThunkIncrementFrame,
+			&HybridSession::ThunkChat,
+			&HybridSession::ThunkDisconnectPlayer,
+			&HybridSession::ThunkGetNetworkStats,
+			&HybridSession::ThunkLogv,
+			&HybridSession::ThunkSetFrameDelay,
+			&HybridSession::ThunkSetDisconnectTimeout,
+			&HybridSession::ThunkSetDisconnectNotifyStart,
+			&HybridSession::ThunkSetExtraTimeout,
+			&HybridSession::ThunkIsSynchronizing,
+			&HybridSession::ThunkOnLoopPoll
+		};
+	}
+
+	const Infra::GgpoSessionVTable HybridSession::kVTable =
+		HybridSession::MakeVTable<Infra::AddPlayerFn>(&HybridSession::ThunkAddPlayer);
+	const Infra::GgpoSessionVTableWithSteamId HybridSession::kVTableWithSteamId =
+		HybridSession::MakeVTable<Infra::AddPlayerWithSteamIdFn>(&HybridSession::ThunkAddPlayerWithSteamId);
+
+	const void* HybridSession::VTableFor(const Infra::GameProfile& profile)
+	{
+		return profile.addPlayerTakesSteamId
+			? static_cast<const void*>(&kVTableWithSteamId)
+			: static_cast<const void*>(&kVTable);
+	}
 
 	HybridSession::HybridSession(
 		const SessionDependencies& deps,
@@ -59,7 +78,7 @@ namespace GekkoAddon::Session
 		uint32_t numPlayers,
 		uint32_t inputSize,
 		const PendingSessionContext& ctx)
-		: m_vtable(&kVTable)
+		: m_vtable(VTableFor(*deps.game.profile))
 		, m_deps(&deps)
 		, m_config(ctx.config)
 		, m_callbacks(callbacks)
@@ -101,8 +120,18 @@ namespace GekkoAddon::Session
 		const int confirmed = GetConfirmedFrame();
 		const Domain::SpectatorHeader leaveHdr =
 			Domain::SpectatorCodec::MakeControl(Domain::SpectatorPacketKind::Leave, m_localSteamId, confirmed);
+		std::vector<uint64_t> recipients = m_spectators.ViewerIds();
 		for (int i = 0; i < m_initialSpectatorCount; ++i)
-			m_deps->transport->SendSpectator(m_initialSpectators[i], &leaveHdr, static_cast<int>(sizeof(leaveHdr)));
+		{
+			const uint64_t id = m_initialSpectators[i];
+			if (id != 0 && std::find(recipients.begin(), recipients.end(), id) == recipients.end())
+				recipients.push_back(id);
+		}
+		for (int repeat = 0; repeat < kLeaveRepeats; ++repeat)
+		{
+			for (uint64_t viewerId : recipients)
+				m_deps->transport->SendSpectator(viewerId, &leaveHdr, static_cast<int>(sizeof(leaveHdr)));
+		}
 
 		LogSummary();
 		CloseSoundRewind();
@@ -120,7 +149,7 @@ namespace GekkoAddon::Session
 		if (!IsGekkoActive() || !m_history.IsAllocated())
 			return -1;
 
-		return (std::min)(gekko_confirmed_frame(m_gekko), m_history.MaxRecordedFrame());
+		return (std::min)(m_history.MaxRecordedFrame(), m_lastLiveFrame);
 	}
 
 	bool HybridSession::ReadConfirmedInput(int frame, uint8_t* out32) const
@@ -289,6 +318,7 @@ namespace GekkoAddon::Session
 		}
 
 		m_history.Allocate();
+		m_lastLiveFrame = -1;
 		m_rollbacks.Reset();
 		m_profile.Reset();
 		m_pacer.Reset(m_link.rttMs);
@@ -359,6 +389,7 @@ namespace GekkoAddon::Session
 		{
 			gekko_set_tick_time_us(m_gekko, m_deps->transport->NowUs());
 			gekko_network_poll(m_gekko);
+			RecordConfirmedInputs(m_gekko, m_history);
 			ProcessSessionEvents(false);
 		}
 		catch (...)
@@ -593,9 +624,6 @@ namespace GekkoAddon::Session
 				continue;
 
 			const GekkoGameEvent::GekkoEventData::GekkoAdvance& adv = ev->data.adv;
-			m_history.Record(adv.frame, adv.inputs,
-				static_cast<uint32_t>((std::min)(static_cast<size_t>(adv.input_len), Core::kTotalInputBytes)));
-
 			if (!stopAtLiveAdvance || adv.rolling_back || adv.running_ahead)
 			{
 				RunResimAdvance(adv);
@@ -607,6 +635,7 @@ namespace GekkoAddon::Session
 			CloseSoundRewind();
 			CopyBoundedInputs(m_liveInputs, sizeof(m_liveInputs), adv.inputs, adv.input_len);
 			m_hasLiveInputs = true;
+			m_lastLiveFrame = adv.frame;
 			return true;
 		}
 
@@ -632,7 +661,7 @@ namespace GekkoAddon::Session
 			const int bytes = m_deps->fnSerializeState(1, buffer, &written);
 			if (bytes > 0 && static_cast<uint32_t>(bytes) <= Core::kStateBufferBytes)
 			{
-				Infra::GameMemory::CountSavedFrame(*m_deps->host);
+				Infra::GameMemory::CountSavedFrame(*m_deps->host, m_deps->game);
 				resultBytes = static_cast<uint32_t>(bytes);
 			}
 		}
@@ -691,7 +720,7 @@ namespace GekkoAddon::Session
 			return;
 
 		const int64_t startUs = m_deps->transport->NowUs();
-		const int currentFrame = Infra::GameMemory::ReadNetplayFrame(*m_deps->host);
+		const int currentFrame = Infra::GameMemory::ReadNetplayFrame(*m_deps->host, m_deps->game);
 		const int framesRolledBack = Domain::SoundRewind::FramesRolledBack(currentFrame, load.frame, m_runahead);
 		m_callbacks.loadGameState(load.state, static_cast<int>(load.state_len), framesRolledBack);
 		const int64_t elapsedUs = m_deps->transport->NowUs() - startUs;
@@ -709,7 +738,8 @@ namespace GekkoAddon::Session
 		// Only the first runahead tick of a session gets here with no load before it.
 		if (!m_soundRewind.IsOpen())
 		{
-			Infra::GameMemory::OpenSoundRewind(*m_deps->host, Domain::SoundRewind::SimFrameBefore(adv.frame, m_runahead));
+			Infra::GameMemory::OpenSoundRewind(*m_deps->host, m_deps->game,
+				Domain::SoundRewind::SimFrameBefore(adv.frame, m_runahead));
 			m_soundRewind.OpenedDirectly();
 		}
 
@@ -837,7 +867,7 @@ namespace GekkoAddon::Session
 		for (int i = 0; i < playerCount; ++i)
 		{
 			int handle = 0;
-			vt->addPlayer(rawBlock, nullptr, &players[i], &handle);
+			Infra::AddPlayerToSession(rawBlock, players[i], deps->game.profile->addPlayerTakesSteamId, &handle);
 		}
 
 		if (delayHandle > 0)
@@ -850,10 +880,11 @@ namespace GekkoAddon::Session
 	{
 		auto* const self = static_cast<HybridSession*>(raw);
 		const Infra::OperatorDeleteSizedFn fnDelete = self->m_deps->fnOperatorDelete;
+		const size_t allocationBytes = self->m_deps->game.profile->peer2PeerAllocationBytes;
 		self->~HybridSession();
 
 		if ((flags & 1u) != 0 && fnDelete != nullptr)
-			fnDelete(raw, Infra::GameOffsets::kPeer2PeerAllocationBytes);
+			fnDelete(raw, allocationBytes);
 
 		return raw;
 	}
@@ -881,8 +912,24 @@ namespace GekkoAddon::Session
 		if (self->m_playerCount < Core::kMaxGgpoPlayers)
 			self->m_players[self->m_playerCount++] = *player;
 
+		if (player->type != Infra::kGgpoPlayerTypeSpectator)
+		{
+			self->m_deps->host->NoteNetPlayer(player->playerNum - 1, player->type == Infra::kGgpoPlayerTypeLocal,
+				Infra::SteamIdOf(*player));
+		}
+
 		*handle = player->type == Infra::kGgpoPlayerTypeSpectator ? self->m_playerCount : player->playerNum;
 		return Infra::kGgpoOk;
+	}
+
+	int __fastcall HybridSession::ThunkAddPlayerWithSteamId(void* raw, void* edx, const Infra::MbtlGgpoPlayer* player,
+		int* handle, const uint64_t* steamId)
+	{
+		if (player == nullptr)
+			return Infra::kGgpoErrorInvalidHandle;
+
+		const Infra::GgpoPlayer converted = Infra::ToGgpoPlayer(*player, steamId);
+		return ThunkAddPlayer(raw, edx, &converted, handle);
 	}
 
 	int __fastcall HybridSession::ThunkAddLocalInput(void* raw, void*, int handle, void* values, int size)
@@ -923,6 +970,7 @@ namespace GekkoAddon::Session
 		{
 			gekko_add_local_input(self->m_gekko, self->m_localGekkoHandle, values);
 			self->m_events = gekko_update_session(self->m_gekko, &self->m_eventCount);
+			RecordConfirmedInputs(self->m_gekko, self->m_history);
 			self->ProcessSessionEvents(true);
 		}
 		catch (...)

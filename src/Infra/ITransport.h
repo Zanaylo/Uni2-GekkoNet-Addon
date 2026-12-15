@@ -2,6 +2,7 @@
 
 #include "Core/Config.h"
 #include "Domain/NegotiationProtocol.h"
+#include "Infra/GameProfile.h"
 
 #include <gekkonet.h>
 
@@ -14,6 +15,7 @@ namespace GekkoAddon::Infra
 	public:
 		virtual ~ITransport() = default;
 
+		virtual void UseGame(const GameProfile&) {}
 		virtual bool Initialize() = 0;
 
 		virtual void PublishLobbyPresence(uint64_t lobbyId, bool enabled) = 0;

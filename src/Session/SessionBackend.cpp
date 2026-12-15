@@ -121,7 +121,7 @@ namespace
 #endif
 
 		GekkoAddon::Infra::SessionDescription desc = {};
-		if (!GekkoAddon::Infra::GameMemory::ReadSessionDescription(*g_deps.host, holder, desc))
+		if (!GekkoAddon::Infra::GameMemory::ReadSessionDescription(*g_deps.host, g_deps.game, holder, desc))
 			return;
 
 		if (!g_deps.transport->Initialize())
@@ -136,7 +136,7 @@ namespace
 		const bool loopbackActive = false;
 		const uint64_t localSteamId = g_deps.host->GetLocalSteamId();
 #endif
-		const uint64_t lobbyId = GekkoAddon::Infra::GameMemory::ReadLobbyId(*g_deps.host);
+		const uint64_t lobbyId = GekkoAddon::Infra::GameMemory::ReadLobbyId(*g_deps.host, g_deps.game);
 
 		if (desc.IsOnlineSpectator())
 		{
@@ -210,7 +210,7 @@ namespace
 
 	void ReplaceSpectatorSessionInPlace(const GekkoAddon::Session::PendingSessionContext& ctx)
 	{
-		void* const session = GekkoAddon::Infra::GameMemory::ReadGgpoSession(*g_deps.host);
+		void* const session = GekkoAddon::Infra::GameMemory::ReadGgpoSession(*g_deps.host, g_deps.game);
 		if (session == nullptr)
 			return;
 
@@ -229,7 +229,7 @@ namespace
 
 		callbacks.onEvent = reinterpret_cast<bool (__cdecl*)(GekkoAddon::Infra::GgpoEvent*)>(onEventAddr);
 
-		// flags = 0 runs ~SpectatorBackend without freeing the 0x2f2c4 block owned by uni2.exe.
+		// flags = 0 runs ~SpectatorBackend without freeing the block, which the game still owns.
 		vt->scalarDeletingDtor(session, nullptr, 0);
 		std::memset(session, 0, sizeof(GekkoAddon::Session::HybridSpectatorSession));
 		new (session) GekkoAddon::Session::HybridSpectatorSession(g_deps, callbacks, ctx);
@@ -287,23 +287,22 @@ namespace GekkoAddon::Session
 		g_deps.registry = &g_registry;
 		g_primaryTransport = &transport;
 
-		const uintptr_t startSessionAddr = host.SignatureAddress(Infra::GameOffsets::kFnStartSessionFromDescription);
-		const uintptr_t ctorAddr = host.SignatureAddress(Infra::GameOffsets::kFnPeer2PeerCtor);
-		const uintptr_t deleteAddr = host.SignatureAddress(Infra::GameOffsets::kFnOperatorDeleteSized);
-		const uintptr_t serializeAddr = host.SignatureAddress(Infra::GameOffsets::kFnSerializeBattleState);
-
-		if (startSessionAddr == 0 || ctorAddr == 0 || deleteAddr == 0)
+		const Infra::GameBinding game = Infra::GameBinding::Resolve(host);
+		if (!game.IsComplete())
 		{
-			host.Log(UNI2_LOG_ERROR, "GekkoNet: game signatures did not resolve (start=0x%x ctor=0x%x delete=0x%x)",
-				static_cast<unsigned>(startSessionAddr), static_cast<unsigned>(ctorAddr),
-				static_cast<unsigned>(deleteAddr));
+			host.Log(UNI2_LOG_ERROR,
+				"GekkoNet: game signatures did not resolve for %s (start=0x%x ctor=0x%x delete=0x%x session=0x%x)",
+				host.GameId(), static_cast<unsigned>(game.startSession), static_cast<unsigned>(game.peer2PeerCtor),
+				static_cast<unsigned>(game.operatorDelete), static_cast<unsigned>(game.ggpoSession));
 			return false;
 		}
 
-		g_deps.fnOperatorDelete = reinterpret_cast<Infra::OperatorDeleteSizedFn>(deleteAddr);
-		g_deps.fnSerializeState = reinterpret_cast<Infra::SerializeBattleStateFn>(serializeAddr);
-		g_startSessionTarget = reinterpret_cast<void*>(startSessionAddr);
-		g_peer2PeerCtorTarget = reinterpret_cast<void*>(ctorAddr);
+		g_deps.game = game;
+		g_deps.fnOperatorDelete = reinterpret_cast<Infra::OperatorDeleteSizedFn>(game.operatorDelete);
+		g_deps.fnSerializeState = reinterpret_cast<Infra::SerializeBattleStateFn>(game.serializeState);
+		g_startSessionTarget = reinterpret_cast<void*>(game.startSession);
+		g_peer2PeerCtorTarget = reinterpret_cast<void*>(game.peer2PeerCtor);
+		transport.UseGame(*game.profile);
 
 		if (!host.CreateHook(g_startSessionTarget, reinterpret_cast<void*>(&HookedStartSession),
 			reinterpret_cast<void**>(&g_origStartSession), "GekkoNet::StartSession"))
@@ -324,10 +323,11 @@ namespace GekkoAddon::Session
 		host.RegisterConfirmedInputProvider(&SessionBackend::QueryConfirmedFrame,
 			&SessionBackend::ReadConfirmedInput, nullptr);
 #ifdef GEKKONET_ENABLE_LOOPBACK
-		g_loopbackLauncher.Initialize(host, &StopLoopbackTransport);
+		if (game.profile == &Infra::kUni2Profile)
+			g_loopbackLauncher.Initialize(host, g_deps.game, &StopLoopbackTransport);
 #endif
 
-		host.Log(UNI2_LOG_INFO, "GekkoNet: hooks installed (direct state save %s, game text %s)",
+		host.Log(UNI2_LOG_INFO, "GekkoNet: hooks installed for %s (direct state save %s, game text %s)", host.GameId(),
 			g_deps.fnSerializeState != nullptr ? "on" : "off", host.CanDrawGameText() ? "on" : "off");
 		return true;
 	}
@@ -344,7 +344,8 @@ namespace GekkoAddon::Session
 			g_presenceEnabled = g_deps.host->GetConfigInt(Core::kConfigSection, Core::kKeyEnabled, 1) != 0;
 		}
 
-		g_deps.transport->PublishLobbyPresence(Infra::GameMemory::ReadLobbyId(*g_deps.host), g_presenceEnabled);
+		g_deps.transport->PublishLobbyPresence(
+			Infra::GameMemory::ReadLobbyId(*g_deps.host, g_deps.game), g_presenceEnabled);
 #ifdef GEKKONET_ENABLE_LOOPBACK
 		g_loopbackLauncher.OnFrame();
 #endif

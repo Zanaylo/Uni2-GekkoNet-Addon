@@ -9,6 +9,8 @@ namespace GekkoAddon::Infra
 	public:
 		static constexpr int kGekkoChannel = 0x474C;
 		static constexpr int kSpectatorChannel = 0x474D;
+		static constexpr int kNegotiationChannel = 0x474B;
+		static constexpr int kGgpoChannel = 1;
 
 		struct ReceivedMessage
 		{
@@ -24,6 +26,7 @@ namespace GekkoAddon::Infra
 		bool Send(uint64_t peerSteamId, const void* data, uint32_t length, int channel) const;
 		int Receive(int channel, ReceivedMessage* outMessages, int maxMessages) const;
 		void Drain(int channel) const;
+		bool TakeAnyFrom(uint64_t peerSteamId, int channel) const;
 
 		int QueryPingMs(uint64_t peerSteamId) const;
 		int64_t LocalTimestampUs() const;

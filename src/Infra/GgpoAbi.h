@@ -45,6 +45,17 @@ namespace GekkoAddon::Infra
 	};
 	static_assert(sizeof(GgpoPlayer) == 0x40, "GGPOPlayer size mismatch");
 
+	struct MbtlGgpoPlayer
+	{
+		int32_t size;
+		int32_t type;
+		int32_t playerNum;
+		char ipAddress[32];
+		uint16_t port;
+		uint16_t pad;
+	};
+	static_assert(sizeof(MbtlGgpoPlayer) == 0x30, "MBTL GGPOPlayer size mismatch");
+
 	struct GgpoNetworkStats
 	{
 		struct
@@ -75,11 +86,16 @@ namespace GekkoAddon::Infra
 	};
 	static_assert(sizeof(GgpoCallbacks) == 0x20, "GGPOSessionCallbacks size mismatch");
 
-	struct GgpoSessionVTable
+	using AddPlayerFn = int (__fastcall*)(void* self, void* edx, const GgpoPlayer* player, int* handle);
+	using AddPlayerWithSteamIdFn = int (__fastcall*)(
+		void* self, void* edx, const MbtlGgpoPlayer* player, int* handle, const uint64_t* steamId);
+
+	template <typename AddPlayer>
+	struct SessionVTableOf
 	{
 		void* (__fastcall* scalarDeletingDtor)(void* self, void* edx, uint32_t flags);
 		int (__fastcall* doPoll)(void* self, void* edx, int timeout, int extra);
-		int (__fastcall* addPlayer)(void* self, void* edx, const GgpoPlayer* player, int* handle);
+		AddPlayer addPlayer;
 		int (__fastcall* addLocalInput)(void* self, void* edx, int handle, void* values, int size);
 		int (__fastcall* syncInput)(void* self, void* edx, void* values, int size, int* disconnectFlags);
 		int (__fastcall* incrementFrame)(void* self, void* edx);
@@ -94,6 +110,9 @@ namespace GekkoAddon::Infra
 		bool (__fastcall* isSynchronizing)(void* self, void* edx);
 		void (__fastcall* onLoopPoll)(void* self, void* edx, void* arg);
 	};
+
+	using GgpoSessionVTable = SessionVTableOf<AddPlayerFn>;
+	using GgpoSessionVTableWithSteamId = SessionVTableOf<AddPlayerWithSteamIdFn>;
 
 	using StartSessionFn = void (__fastcall*)(void* holder, void* edx);
 	using Peer2PeerCtorFn = void* (__fastcall*)(

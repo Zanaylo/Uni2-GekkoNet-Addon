@@ -10,6 +10,12 @@ namespace GekkoAddon::Infra
 		return instance;
 	}
 
+	void DualPathTransport::UseGame(const GameProfile& game)
+	{
+		m_ggpoWire = game.ggpoWire;
+		SteamTransport::Instance().UseGame(game);
+	}
+
 	bool DualPathTransport::Initialize()
 	{
 		if (m_ready)
@@ -18,7 +24,9 @@ namespace GekkoAddon::Infra
 		if (!SteamTransport::Instance().Initialize())
 			return false;
 
-		m_sdr.Initialize();
+		if (!m_sdr.Initialize() && m_ggpoWire == GgpoWire::NetworkingMessages)
+			return false;
+
 		m_adapter.send_data = &DualPathTransport::AdapterSend;
 		m_adapter.receive_data = &DualPathTransport::AdapterReceive;
 		m_adapter.free_data = &DualPathTransport::AdapterFree;
@@ -50,12 +58,39 @@ namespace GekkoAddon::Infra
 
 	bool DualPathTransport::SendNegotiation(const Domain::WirePacket& packet)
 	{
+		if (m_ggpoWire == GgpoWire::NetworkingMessages)
+		{
+			return m_sdr.Send(m_peer, &packet, static_cast<uint32_t>(sizeof(packet)),
+				SteamMessagesTransport::kNegotiationChannel);
+		}
+
 		return SteamTransport::Instance().SendNegotiation(packet);
 	}
 
 	bool DualPathTransport::ReceiveNegotiation(Domain::WirePacket& outPacket, uint64_t& outSender)
 	{
+		if (m_ggpoWire == GgpoWire::NetworkingMessages)
+			return ReceiveNegotiationMessage(outPacket, outSender);
+
 		return SteamTransport::Instance().ReceiveNegotiation(outPacket, outSender);
+	}
+
+	bool DualPathTransport::ReceiveNegotiationMessage(Domain::WirePacket& outPacket, uint64_t& outSender)
+	{
+		SteamMessagesTransport::ReceivedMessage message;
+		while (m_sdr.Receive(SteamMessagesTransport::kNegotiationChannel, &message, 1) > 0)
+		{
+			if (message.senderSteamId != m_peer ||
+				!Domain::NegotiationProtocol::Parse(message.payload, static_cast<int>(message.size), outPacket))
+			{
+				continue;
+			}
+
+			outSender = message.senderSteamId;
+			return true;
+		}
+
+		return false;
 	}
 
 	void DualPathTransport::DrainSessionChannels()
@@ -65,6 +100,12 @@ namespace GekkoAddon::Infra
 		{
 			m_sdr.Drain(SteamMessagesTransport::kGekkoChannel);
 			m_sdr.Drain(SteamMessagesTransport::kSpectatorChannel);
+		}
+
+		if (m_ggpoWire == GgpoWire::NetworkingMessages)
+		{
+			m_sdr.Drain(SteamMessagesTransport::kNegotiationChannel);
+			m_sdr.Drain(SteamMessagesTransport::kGgpoChannel);
 		}
 	}
 
@@ -125,7 +166,9 @@ namespace GekkoAddon::Infra
 
 	bool DualPathTransport::HasGgpoTraffic()
 	{
-		return SteamTransport::Instance().HasGgpoTraffic();
+		return m_ggpoWire == GgpoWire::NetworkingMessages
+			? m_sdr.TakeAnyFrom(m_peer, SteamMessagesTransport::kGgpoChannel)
+			: SteamTransport::Instance().HasGgpoTraffic();
 	}
 
 	GekkoNetAdapter* DualPathTransport::Adapter()

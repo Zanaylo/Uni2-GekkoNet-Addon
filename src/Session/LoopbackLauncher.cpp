@@ -123,9 +123,11 @@ namespace
 
 namespace GekkoAddon::Session
 {
-	bool LoopbackLauncher::Initialize(Core::AddonHost& host, StopTransportFn stopTransport)
+	bool LoopbackLauncher::Initialize(Core::AddonHost& host, const Infra::GameBinding& game,
+		StopTransportFn stopTransport)
 	{
 		m_host = &host;
+		m_game = &game;
 		m_stopTransport = stopTransport;
 
 		m_fnRankSetup = host.SignatureAddress(Infra::GameOffsets::kFnRankMatchSetup);
@@ -181,8 +183,8 @@ namespace GekkoAddon::Session
 			return;
 		}
 
-		if (Infra::GameMemory::ReadGgpoSession(*m_host) != nullptr ||
-			Infra::GameMemory::ReadLobbyId(*m_host) != 0)
+		if (Infra::GameMemory::ReadGgpoSession(*m_host, *m_game) != nullptr ||
+			Infra::GameMemory::ReadLobbyId(*m_host, *m_game) != 0)
 		{
 			m_host->ShowToast(true, UNI2_TOAST_WARNING, "Leave your current match or room first");
 			return;
@@ -277,7 +279,7 @@ namespace GekkoAddon::Session
 		m_host->Log(UNI2_LOG_INFO, "GekkoNet: ending 1-PC loopback (%s)", reason != nullptr ? reason : "done");
 		m_host->SetSessionBuilder(nullptr, nullptr);
 
-		if (Infra::GameMemory::ReadGgpoSession(*m_host) != nullptr)
+		if (Infra::GameMemory::ReadGgpoSession(*m_host, *m_game) != nullptr)
 			CallTeardown(m_fnTeardown);
 
 		const uint8_t zero = 0;
@@ -484,7 +486,7 @@ namespace GekkoAddon::Session
 			return;
 		}
 
-		const bool hasSession = Infra::GameMemory::ReadGgpoSession(*m_host) != nullptr;
+		const bool hasSession = Infra::GameMemory::ReadGgpoSession(*m_host, *m_game) != nullptr;
 		if (hasSession)
 			m_sessionSeen = true;
 

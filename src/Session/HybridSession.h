@@ -34,8 +34,8 @@ namespace GekkoAddon::Session
 	class HybridSession
 	{
 	public:
-		// Constructed in-place inside UNI2's 0x5d890 Peer2PeerBackend allocation so fallback can construct stock Peer2PeerBackend in-place.
-		const Infra::GgpoSessionVTable* m_vtable = nullptr;
+		// Constructed in-place inside the game's Peer2PeerBackend allocation so fallback can construct stock Peer2PeerBackend in-place.
+		const void* m_vtable = nullptr;
 
 		HybridSession(
 			const SessionDependencies& deps,
@@ -95,6 +95,8 @@ namespace GekkoAddon::Session
 		static void* __fastcall ThunkDtor(void* raw, void*, uint32_t flags);
 		static int __fastcall ThunkDoPoll(void* raw, void*, int timeout, int extra);
 		static int __fastcall ThunkAddPlayer(void* raw, void*, const Infra::GgpoPlayer* player, int* handle);
+		static int __fastcall ThunkAddPlayerWithSteamId(void* raw, void* edx, const Infra::MbtlGgpoPlayer* player,
+			int* handle, const uint64_t* steamId);
 		static int __fastcall ThunkAddLocalInput(void* raw, void*, int handle, void* values, int size);
 		static int __fastcall ThunkSyncInput(void* raw, void*, void* values, int size, int* disconnectFlags);
 		static int __fastcall ThunkIncrementFrame(void* raw, void*);
@@ -109,7 +111,12 @@ namespace GekkoAddon::Session
 		static bool __fastcall ThunkIsSynchronizing(void* raw, void*);
 		static void __fastcall ThunkOnLoopPoll(void*, void*, void*);
 
+		template <typename AddPlayer>
+		static constexpr Infra::SessionVTableOf<AddPlayer> MakeVTable(AddPlayer addPlayer);
+		static const void* VTableFor(const Infra::GameProfile& profile);
+
 		static const Infra::GgpoSessionVTable kVTable;
+		static const Infra::GgpoSessionVTableWithSteamId kVTableWithSteamId;
 
 		const SessionDependencies* m_deps = nullptr;
 		Core::Config m_config;
@@ -167,6 +174,7 @@ namespace GekkoAddon::Session
 		mutable Domain::SessionProfile m_profile;
 		Stats m_stats;
 		Core::InputHistory m_history;
+		int m_lastLiveFrame = -1;
 		uint8_t m_spectatorRxBuf[2048] = {};
 		std::vector<Domain::SpectatorHostStream::OutPacket> m_spectatorOut;
 
@@ -184,4 +192,6 @@ namespace GekkoAddon::Session
 	static_assert(offsetof(HybridSession, m_vtable) == 0, "HybridSession m_vtable must be at offset 0");
 	static_assert(sizeof(HybridSession) <= Infra::GameOffsets::kPeer2PeerAllocationBytes,
 		"HybridSession exceeds Peer2PeerBackend size");
+	static_assert(sizeof(HybridSession) <= Infra::MbtlOffsets::kPeer2PeerAllocationBytes,
+		"HybridSession exceeds MBTL's Peer2PeerBackend size");
 }

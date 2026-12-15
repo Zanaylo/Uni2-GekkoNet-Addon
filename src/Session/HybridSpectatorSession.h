@@ -16,8 +16,8 @@ namespace GekkoAddon::Session
 	class HybridSpectatorSession
 	{
 	public:
-		// Constructed in-place inside UNI2's 0x2f2c4 SpectatorBackend allocation.
-		const Infra::GgpoSessionVTable* m_vtable = nullptr;
+		// Constructed in-place inside the game's SpectatorBackend allocation.
+		const void* m_vtable = nullptr;
 
 		HybridSpectatorSession(
 			const SessionDependencies& deps,
@@ -33,14 +33,16 @@ namespace GekkoAddon::Session
 		void SendControl(Domain::SpectatorPacketKind kind, int frame) const;
 		void PollSpectator();
 		void MarkRunning();
+		void BeginAbortBeforeSync(const char* reason);
 		void MarkDisconnected(const char* reason);
 
-		static bool __stdcall CatchUpPredicate(void* user);
 		static bool __stdcall PresentSkipPredicate(void* user);
 
 		static void* __fastcall ThunkDtor(void* raw, void*, uint32_t flags);
 		static int __fastcall ThunkDoPoll(void* raw, void*, int timeout, int extra);
 		static int __fastcall ThunkAddPlayer(void* raw, void*, const Infra::GgpoPlayer* player, int* handle);
+		static int __fastcall ThunkAddPlayerWithSteamId(void* raw, void* edx, const Infra::MbtlGgpoPlayer* player,
+			int* handle, const uint64_t* steamId);
 		static int __fastcall ThunkAddLocalInput(void* raw, void*, int handle, void* values, int size);
 		static int __fastcall ThunkSyncInput(void* raw, void*, void* values, int size, int* disconnectFlags);
 		static int __fastcall ThunkIncrementFrame(void* raw, void*);
@@ -55,7 +57,12 @@ namespace GekkoAddon::Session
 		static bool __fastcall ThunkIsSynchronizing(void* raw, void*);
 		static void __fastcall ThunkOnLoopPoll(void*, void*, void*);
 
+		template <typename AddPlayer>
+		static constexpr Infra::SessionVTableOf<AddPlayer> MakeVTable(AddPlayer addPlayer);
+		static const void* VTableFor(const Infra::GameProfile& profile);
+
 		static const Infra::GgpoSessionVTable kVTable;
+		static const Infra::GgpoSessionVTableWithSteamId kVTableWithSteamId;
 
 		const SessionDependencies* m_deps = nullptr;
 		Core::Config m_config;
@@ -65,12 +72,16 @@ namespace GekkoAddon::Session
 
 		Domain::SpectatorViewerBuffer m_buffer;
 		bool m_synchronizing = true;
+		bool m_abortAfterSync = false;
 		bool m_hostDisconnected = false;
+		const char* m_abortReason = nullptr;
 		int m_disconnectTimeout = 8000;
 		uint32_t m_createdMs = 0;
 		uint32_t m_lastJoinReqMs = 0;
 		uint32_t m_lastPacketMs = 0;
+		uint32_t m_abortStartedMs = 0;
 		int m_playedFrames = 0;
+		int m_skippedPresents = 0;
 		uint8_t m_rxBuf[2048] = {};
 	};
 
@@ -78,4 +89,6 @@ namespace GekkoAddon::Session
 		"HybridSpectatorSession m_vtable must be at offset 0");
 	static_assert(sizeof(HybridSpectatorSession) <= Infra::GameOffsets::kSpectatorBackendAllocationBytes,
 		"HybridSpectatorSession exceeds SpectatorBackend size");
+	static_assert(sizeof(HybridSpectatorSession) <= Infra::MbtlOffsets::kSpectatorBackendAllocationBytes,
+		"HybridSpectatorSession exceeds MBTL's SpectatorBackend size");
 }

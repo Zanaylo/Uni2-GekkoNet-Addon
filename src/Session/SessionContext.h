@@ -3,6 +3,7 @@
 #include "Core/AddonHost.h"
 #include "Core/Config.h"
 #include "Domain/NegotiationProtocol.h"
+#include "Infra/GameBinding.h"
 #include "Infra/GgpoAbi.h"
 #include "Infra/ITransport.h"
 
@@ -99,6 +100,7 @@ namespace GekkoAddon::Session
 		Core::AddonHost* host = nullptr;
 		Infra::ITransport* transport = nullptr;
 		SessionRegistry* registry = nullptr;
+		Infra::GameBinding game;
 
 		Infra::Peer2PeerCtorFn origPeer2PeerCtor = nullptr;
 		Infra::OperatorDeleteSizedFn fnOperatorDelete = nullptr;

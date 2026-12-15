@@ -2,6 +2,7 @@
 
 #include "Core/AddonHost.h"
 #include "Core/Config.h"
+#include "Infra/GameBinding.h"
 #include "Infra/GameOffsets.h"
 
 #include <cstdint>
@@ -13,7 +14,7 @@ namespace GekkoAddon::Session
 	public:
 		using StopTransportFn = void (*)();
 
-		bool Initialize(Core::AddonHost& host, StopTransportFn stopTransport);
+		bool Initialize(Core::AddonHost& host, const Infra::GameBinding& game, StopTransportFn stopTransport);
 		void OnFrame();
 		void Shutdown();
 
@@ -44,6 +45,7 @@ namespace GekkoAddon::Session
 		static bool __stdcall OnSessionBuilder(void* holder, void* user);
 
 		Core::AddonHost* m_host = nullptr;
+		const Infra::GameBinding* m_game = nullptr;
 		StopTransportFn m_stopTransport = nullptr;
 
 		uintptr_t m_fnRankSetup = 0;

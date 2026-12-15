@@ -42,7 +42,8 @@ namespace GekkoAddon::Domain
 		static constexpr uint32_t kMagic = 0x50534B47u;
 		static constexpr uint16_t kVersion = 1;
 		static constexpr int kMaxBatchFrames = 120;
-		static constexpr size_t kMaxEncodedPacketBytes = 1900;
+		// Steam splits an unreliable message above its ~1200 byte MTU and drops it whole when one piece is lost.
+		static constexpr size_t kMaxEncodedPacketBytes = 1150;
 
 		static bool EncodeBatch(uint64_t senderSteamId, int startFrame, const Core::InputHistory& history,
 			int maxConfirmedFrame, int maxFrames, std::vector<uint8_t>& outPacket, int& outEncodedFrames);
@@ -61,7 +62,7 @@ namespace GekkoAddon::Domain
 		static constexpr int kMaxWindowFrames = 600;
 		static constexpr uint32_t kCatchUpIntervalMs = 25;
 		static constexpr uint32_t kLiveIntervalMs = 50;
-		static constexpr uint32_t kRewindTimeoutMs = 1500;
+		static constexpr uint32_t kRewindTimeoutMs = 500;
 		static constexpr uint32_t kDropTimeoutMs = 15000;
 		static constexpr uint32_t kJoinAcceptCooldownMs = 200;
 
@@ -80,6 +81,7 @@ namespace GekkoAddon::Domain
 			std::vector<OutPacket>& outPackets);
 
 		int ViewerCount() const { return static_cast<int>(m_viewers.size()); }
+		std::vector<uint64_t> ViewerIds() const;
 		uint64_t BytesSent() const { return m_bytesSent; }
 
 	private:
@@ -96,6 +98,7 @@ namespace GekkoAddon::Domain
 		};
 
 		Viewer* Find(uint64_t steamId);
+		static void RewindIfStalled(Viewer& viewer, uint32_t nowMs);
 
 		uint64_t m_localSteamId = 0;
 		std::vector<Viewer> m_viewers;

@@ -10,36 +10,59 @@ namespace
 {
 	constexpr uint32_t kJoinRetryMs = 250;
 	constexpr uint32_t kDefaultHostTimeoutMs = 15000;
+	// Stay well below UNI2's 900-frame (15 s) scene-15 sync timeout (0x4452CD), which sets
+	// the fatal room-error byte [0x02157E99] = 1 and tears down the room.
+	constexpr uint32_t kInitialAcceptTimeoutMs = 8000;
+	constexpr uint32_t kInitialSyncTimeoutMs = 12000;
+	constexpr uint32_t kAbortGraceMs = 1000;
 	constexpr int kHostHandle = 1;
 	constexpr int kMaxSpectatorPacketsPerPoll = 32;
+	constexpr int kMaxConsecutivePresentSkips = 3;
 }
 
 namespace GekkoAddon::Session
 {
-	const Infra::GgpoSessionVTable HybridSpectatorSession::kVTable = {
-		&HybridSpectatorSession::ThunkDtor,
-		&HybridSpectatorSession::ThunkDoPoll,
-		&HybridSpectatorSession::ThunkAddPlayer,
-		&HybridSpectatorSession::ThunkAddLocalInput,
-		&HybridSpectatorSession::ThunkSyncInput,
-		&HybridSpectatorSession::ThunkIncrementFrame,
-		&HybridSpectatorSession::ThunkChat,
-		&HybridSpectatorSession::ThunkDisconnectPlayer,
-		&HybridSpectatorSession::ThunkGetNetworkStats,
-		&HybridSpectatorSession::ThunkLogv,
-		&HybridSpectatorSession::ThunkSetFrameDelay,
-		&HybridSpectatorSession::ThunkSetDisconnectTimeout,
-		&HybridSpectatorSession::ThunkSetDisconnectNotifyStart,
-		&HybridSpectatorSession::ThunkSetExtraTimeout,
-		&HybridSpectatorSession::ThunkIsSynchronizing,
-		&HybridSpectatorSession::ThunkOnLoopPoll
-	};
+	template <typename AddPlayer>
+	constexpr Infra::SessionVTableOf<AddPlayer> HybridSpectatorSession::MakeVTable(AddPlayer addPlayer)
+	{
+		return {
+			&HybridSpectatorSession::ThunkDtor,
+			&HybridSpectatorSession::ThunkDoPoll,
+			addPlayer,
+			&HybridSpectatorSession::ThunkAddLocalInput,
+			&HybridSpectatorSession::ThunkSyncInput,
+			&HybridSpectatorSession::ThunkIncrementFrame,
+			&HybridSpectatorSession::ThunkChat,
+			&HybridSpectatorSession::ThunkDisconnectPlayer,
+			&HybridSpectatorSession::ThunkGetNetworkStats,
+			&HybridSpectatorSession::ThunkLogv,
+			&HybridSpectatorSession::ThunkSetFrameDelay,
+			&HybridSpectatorSession::ThunkSetDisconnectTimeout,
+			&HybridSpectatorSession::ThunkSetDisconnectNotifyStart,
+			&HybridSpectatorSession::ThunkSetExtraTimeout,
+			&HybridSpectatorSession::ThunkIsSynchronizing,
+			&HybridSpectatorSession::ThunkOnLoopPoll
+		};
+	}
+
+	const Infra::GgpoSessionVTable HybridSpectatorSession::kVTable =
+		HybridSpectatorSession::MakeVTable<Infra::AddPlayerFn>(&HybridSpectatorSession::ThunkAddPlayer);
+	const Infra::GgpoSessionVTableWithSteamId HybridSpectatorSession::kVTableWithSteamId =
+		HybridSpectatorSession::MakeVTable<Infra::AddPlayerWithSteamIdFn>(
+			&HybridSpectatorSession::ThunkAddPlayerWithSteamId);
+
+	const void* HybridSpectatorSession::VTableFor(const Infra::GameProfile& profile)
+	{
+		return profile.addPlayerTakesSteamId
+			? static_cast<const void*>(&kVTableWithSteamId)
+			: static_cast<const void*>(&kVTable);
+	}
 
 	HybridSpectatorSession::HybridSpectatorSession(
 		const SessionDependencies& deps,
 		const Infra::GgpoCallbacks& callbacks,
 		const PendingSessionContext& ctx)
-		: m_vtable(&kVTable)
+		: m_vtable(VTableFor(*deps.game.profile))
 		, m_deps(&deps)
 		, m_config(ctx.config)
 		, m_callbacks(callbacks)
@@ -54,7 +77,8 @@ namespace GekkoAddon::Session
 		SendControl(Domain::SpectatorPacketKind::JoinRequest, 0);
 		m_lastJoinReqMs = m_createdMs;
 
-		m_deps->host->SetCatchUp(&HybridSpectatorSession::CatchUpPredicate, this);
+		// Do not register SetCatchUp here: FrameStepper loops kFnFrameUpdate below SyncInput, which
+		// burns CPU without consuming extra netplay frames. FrameWaitSkip drives real fast-forward.
 		m_deps->host->SetPresentSkip(&HybridSpectatorSession::PresentSkipPredicate, this);
 		m_deps->registry->SetActiveSpectator(this);
 
@@ -66,7 +90,6 @@ namespace GekkoAddon::Session
 	{
 		SendControl(Domain::SpectatorPacketKind::Leave, m_buffer.ContiguousFrame());
 
-		m_deps->host->SetCatchUp(nullptr, nullptr);
 		m_deps->host->SetPresentSkip(nullptr, nullptr);
 
 		m_deps->registry->LockExclusive();
@@ -139,12 +162,30 @@ namespace GekkoAddon::Session
 		if (m_buffer.BuildAckIfDue(now, ack))
 			m_deps->transport->SendSpectator(m_hostSteamId, &ack, static_cast<int>(sizeof(ack)));
 
+		if (m_abortAfterSync)
+		{
+			if (!m_hostDisconnected && now - m_abortStartedMs >= kAbortGraceMs)
+				MarkDisconnected(m_abortReason);
+			return;
+		}
+
 		if (m_synchronizing && m_buffer.ReadyToPlay())
 			MarkRunning();
 
 		if (m_buffer.HostLeft())
 		{
-			MarkDisconnected("host ended match");
+			if (m_synchronizing)
+				BeginAbortBeforeSync("host ended match");
+			else if (m_buffer.BufferedFrames() == 0)
+				MarkDisconnected("host ended match");
+			return;
+		}
+
+		if (m_synchronizing)
+		{
+			const uint32_t syncTimeoutMs = m_buffer.HostAccepted() ? kInitialSyncTimeoutMs : kInitialAcceptTimeoutMs;
+			if (now - m_createdMs >= syncTimeoutMs)
+				BeginAbortBeforeSync("host unavailable before sync");
 			return;
 		}
 
@@ -152,8 +193,10 @@ namespace GekkoAddon::Session
 			? static_cast<uint32_t>((std::max)(m_disconnectTimeout, static_cast<int>(kDefaultHostTimeoutMs)))
 			: kDefaultHostTimeoutMs;
 		const uint32_t referenceMs = m_lastPacketMs != 0 ? m_lastPacketMs : m_createdMs;
-		if (!m_hostDisconnected && now - referenceMs >= timeoutMs)
+		if (!m_hostDisconnected && m_buffer.BufferedFrames() == 0 && now - referenceMs >= timeoutMs)
+		{
 			MarkDisconnected("host timed out");
+		}
 	}
 
 	void HybridSpectatorSession::MarkRunning()
@@ -169,6 +212,22 @@ namespace GekkoAddon::Session
 			m_buffer.BufferedFrames());
 	}
 
+	void HybridSpectatorSession::BeginAbortBeforeSync(const char* reason)
+	{
+		if (m_abortAfterSync || m_hostDisconnected)
+			return;
+
+		// UNI2's scene-15 battle-start loop ignores GGPO_EVENTCODE_DISCONNECTED_FROM_PEER while
+		// IsSynchronizing() is true and tears down the room after 900 frames. Finish sync first so
+		// UNI2 enters scene 1 and processes the disconnect cleanly back to the room.
+		m_abortAfterSync = true;
+		m_abortReason = reason != nullptr ? reason : "host ended match";
+		m_abortStartedMs = Infra::Clock::NowMs();
+		m_deps->host->Log(UNI2_LOG_INFO, "GekkoNet: spectator aborting cleanly before sync vs %llu (%s)",
+			static_cast<unsigned long long>(m_hostSteamId), m_abortReason);
+		MarkRunning();
+	}
+
 	void HybridSpectatorSession::MarkDisconnected(const char* reason)
 	{
 		if (m_hostDisconnected)
@@ -180,26 +239,35 @@ namespace GekkoAddon::Session
 			static_cast<unsigned long long>(m_hostSteamId), reason != nullptr ? reason : "unknown");
 	}
 
-	bool __stdcall HybridSpectatorSession::CatchUpPredicate(void* user)
-	{
-		auto* const self = static_cast<HybridSpectatorSession*>(user);
-		return self != nullptr && !self->m_synchronizing && self->m_buffer.ShouldCatchUp();
-	}
-
 	bool __stdcall HybridSpectatorSession::PresentSkipPredicate(void* user)
 	{
 		auto* const self = static_cast<HybridSpectatorSession*>(user);
-		return self != nullptr && !self->m_synchronizing && self->m_buffer.ShouldSkipPresent();
+		if (self == nullptr || self->m_synchronizing || !self->m_buffer.ShouldSkipPresent())
+		{
+			if (self != nullptr)
+				self->m_skippedPresents = 0;
+			return false;
+		}
+
+		if (self->m_skippedPresents >= kMaxConsecutivePresentSkips)
+		{
+			self->m_skippedPresents = 0;
+			return false;
+		}
+
+		++self->m_skippedPresents;
+		return true;
 	}
 
 	void* __fastcall HybridSpectatorSession::ThunkDtor(void* raw, void*, uint32_t flags)
 	{
 		auto* const self = static_cast<HybridSpectatorSession*>(raw);
 		const Infra::OperatorDeleteSizedFn fnDelete = self->m_deps->fnOperatorDelete;
+		const size_t allocationBytes = self->m_deps->game.profile->spectatorAllocationBytes;
 		self->~HybridSpectatorSession();
 
 		if ((flags & 1u) != 0 && fnDelete != nullptr)
-			fnDelete(raw, Infra::GameOffsets::kSpectatorBackendAllocationBytes);
+			fnDelete(raw, allocationBytes);
 
 		return raw;
 	}
@@ -215,6 +283,12 @@ namespace GekkoAddon::Session
 		if (handle != nullptr)
 			*handle = kHostHandle;
 		return Infra::kGgpoOk;
+	}
+
+	int __fastcall HybridSpectatorSession::ThunkAddPlayerWithSteamId(void* raw, void* edx,
+		const Infra::MbtlGgpoPlayer*, int* handle, const uint64_t*)
+	{
+		return ThunkAddPlayer(raw, edx, nullptr, handle);
 	}
 
 	int __fastcall HybridSpectatorSession::ThunkAddLocalInput(void*, void*, int, void*, int)
@@ -235,10 +309,23 @@ namespace GekkoAddon::Session
 		if (self->m_synchronizing)
 			return Infra::kGgpoErrorNotSynchronized;
 
+		if (self->m_abortAfterSync && !self->m_hostDisconnected)
+			self->MarkDisconnected(self->m_abortReason);
+
+		if (disconnectFlags != nullptr)
+			*disconnectFlags = self->m_hostDisconnected ? 1 : 0;
+
 		uint8_t frameBytes[Core::kTotalInputBytes] = {};
 		int frame = -1;
 		if (!self->m_buffer.PopNextFrame(frameBytes, frame))
+		{
+			if (self->m_hostDisconnected)
+			{
+				std::memset(values, 0, static_cast<size_t>(size));
+				return Infra::kGgpoOk;
+			}
 			return Infra::kGgpoErrorNotSynchronized;
+		}
 
 		const size_t copyBytes = (std::min)(static_cast<size_t>(size), Core::kTotalInputBytes);
 		std::memcpy(values, frameBytes, copyBytes);
