@@ -1,7 +1,10 @@
 #include "Infra/SteamTransport.h"
 
+#include "Infra/Clock.h"
+
 #include <Windows.h>
 
+#include <cstdlib>
 #include <cstring>
 
 namespace
@@ -19,6 +22,17 @@ namespace
 	using GetLobbyMemberDataFn = const char* (__cdecl*)(void*, uint64_t, uint64_t, const char*);
 	using GetNumLobbyMembersFn = int (__cdecl*)(void*, uint64_t);
 	using GetLobbyMemberByIndexFn = uint64_t (__cdecl*)(void*, uint64_t, int);
+	using GetLobbyByIndexFn = uint64_t (__cdecl*)(void*, int);
+	using GetLobbyOwnerFn = uint64_t (__cdecl*)(void*, uint64_t);
+	using GetLobbyDataFn = const char* (__cdecl*)(void*, uint64_t, const char*);
+	using SetLobbyDataFn = bool (__cdecl*)(void*, uint64_t, const char*, const char*);
+	using GetSteamIdFn = uint64_t (__cdecl*)(void*);
+
+	constexpr const char* kUserAccessors[] = {
+		"SteamAPI_SteamUser_v024", "SteamAPI_SteamUser_v023", "SteamAPI_SteamUser_v022",
+		"SteamAPI_SteamUser_v021", "SteamAPI_SteamUser_v020", "SteamAPI_SteamUser_v019",
+		"SteamAPI_SteamUser_v018", "SteamUser"
+	};
 
 	AccessorFn g_netAccessor = nullptr;
 	SendP2PPacketFn g_sendP2P = nullptr;
@@ -30,20 +44,12 @@ namespace
 	GetLobbyMemberDataFn g_getLobbyMemberData = nullptr;
 	GetNumLobbyMembersFn g_getNumLobbyMembers = nullptr;
 	GetLobbyMemberByIndexFn g_getLobbyMemberByIndex = nullptr;
-
-	int64_t QpcNowUs()
-	{
-		static const int64_t freq = []
-		{
-			LARGE_INTEGER f = {};
-			QueryPerformanceFrequency(&f);
-			return f.QuadPart > 0 ? f.QuadPart : 1;
-		}();
-
-		LARGE_INTEGER now = {};
-		QueryPerformanceCounter(&now);
-		return (now.QuadPart * 1000000LL) / freq;
-	}
+	GetLobbyByIndexFn g_getLobbyByIndex = nullptr;
+	GetLobbyOwnerFn g_getLobbyOwner = nullptr;
+	GetLobbyDataFn g_getLobbyData = nullptr;
+	SetLobbyDataFn g_setLobbyData = nullptr;
+	AccessorFn g_userAccessor = nullptr;
+	GetSteamIdFn g_getSteamId = nullptr;
 
 	void* SafeCallAccessor(AccessorFn fn)
 	{
@@ -81,6 +87,91 @@ namespace
 			outGekko = g_getLobbyMemberData(matchmaking, lobbyId, peerSteamId, gekkoKey);
 			outMod = g_getLobbyMemberData(matchmaking, lobbyId, peerSteamId, modKey);
 			return true;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return false;
+		}
+	}
+
+	const char* SafeGetLobbyMemberValue(void* matchmaking, uint64_t lobbyId, uint64_t steamId, const char* key)
+	{
+		__try
+		{
+			return g_getLobbyMemberData(matchmaking, lobbyId, steamId, key);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return nullptr;
+		}
+	}
+
+	const char* SafeGetLobbyValue(void* matchmaking, uint64_t lobbyId, const char* key)
+	{
+		__try
+		{
+			return g_getLobbyData(matchmaking, lobbyId, key);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return nullptr;
+		}
+	}
+
+	bool SafeSetLobbyData(void* matchmaking, uint64_t lobbyId, const char* key, const char* value)
+	{
+		__try
+		{
+			return g_setLobbyData(matchmaking, lobbyId, key, value);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return false;
+		}
+	}
+
+	uint64_t SafeGetLobbyOwner(void* matchmaking, uint64_t lobbyId)
+	{
+		__try
+		{
+			return g_getLobbyOwner(matchmaking, lobbyId);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return 0;
+		}
+	}
+
+	bool SafeSearchLobbyOwnerHasKey(void* matchmaking, uint64_t ownerSteamId, const char* ownerKey,
+		const char* key)
+	{
+		__try
+		{
+			// MBTL's lobby count stores the post-filter room count, not Steam's raw match count;
+			// scan GetLobbyByIndex until it returns 0 so filtered-out lobbies ahead of a match cannot hide it.
+			for (int i = 0; i < 64; ++i)
+			{
+				const uint64_t lobbyId = g_getLobbyByIndex(matchmaking, i);
+				if (lobbyId == 0)
+					break;
+
+				uint64_t lobbyOwner = g_getLobbyOwner(matchmaking, lobbyId);
+				if (lobbyOwner == 0 && ownerKey != nullptr)
+				{
+					// GetLobbyOwner returns 0 for unjoined lobbies; games mirror the host Steam ID in lobby data.
+					const char* const ownerStr = g_getLobbyData(matchmaking, lobbyId, ownerKey);
+					if (ownerStr != nullptr && ownerStr[0] != '\0')
+						lobbyOwner = std::strtoull(ownerStr, nullptr, 0);
+				}
+
+				if (lobbyOwner != ownerSteamId)
+					continue;
+
+				const char* const val = g_getLobbyData(matchmaking, lobbyId, key);
+				if (val != nullptr && val[0] == '1' && val[1] == '\0')
+					return true;
+			}
+			return false;
 		}
 		__except (EXCEPTION_EXECUTE_HANDLER)
 		{
@@ -140,6 +231,18 @@ namespace
 	{
 		return reinterpret_cast<T>(GetProcAddress(steam, name));
 	}
+
+	uint64_t SafeGetSteamId(void* user)
+	{
+		__try
+		{
+			return g_getSteamId(user);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return 0;
+		}
+	}
 }
 
 namespace GekkoAddon::Infra
@@ -168,6 +271,18 @@ namespace GekkoAddon::Infra
 		g_getLobbyMemberData = SteamExport<GetLobbyMemberDataFn>(steam, "SteamAPI_ISteamMatchmaking_GetLobbyMemberData");
 		g_getNumLobbyMembers = SteamExport<GetNumLobbyMembersFn>(steam, "SteamAPI_ISteamMatchmaking_GetNumLobbyMembers");
 		g_getLobbyMemberByIndex = SteamExport<GetLobbyMemberByIndexFn>(steam, "SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex");
+		g_getLobbyByIndex = SteamExport<GetLobbyByIndexFn>(steam, "SteamAPI_ISteamMatchmaking_GetLobbyByIndex");
+		g_getLobbyOwner = SteamExport<GetLobbyOwnerFn>(steam, "SteamAPI_ISteamMatchmaking_GetLobbyOwner");
+		g_getLobbyData = SteamExport<GetLobbyDataFn>(steam, "SteamAPI_ISteamMatchmaking_GetLobbyData");
+		g_setLobbyData = SteamExport<SetLobbyDataFn>(steam, "SteamAPI_ISteamMatchmaking_SetLobbyData");
+		g_getSteamId = SteamExport<GetSteamIdFn>(steam, "SteamAPI_ISteamUser_GetSteamID");
+		g_userAccessor = nullptr;
+		for (const char* name : kUserAccessors)
+		{
+			g_userAccessor = SteamExport<AccessorFn>(steam, name);
+			if (g_userAccessor != nullptr)
+				break;
+		}
 
 		if (g_netAccessor == nullptr || g_sendP2P == nullptr || g_isAvailable == nullptr || g_readP2P == nullptr)
 			return false;
@@ -189,23 +304,67 @@ namespace GekkoAddon::Infra
 			m_publishedLobby = lobbyId;
 			m_publishedState = -1;
 			m_lastPublishMs = 0;
+			m_publishedOwnerLobby = 0;
+			m_publishedOwnerState = -1;
+			m_lastOwnerPublishMs = 0;
 		}
 
 		const int desired = enabled ? 1 : 0;
-		if (lobbyId == 0 || m_publishedState == desired || !Initialize() || g_setLobbyMemberData == nullptr)
+		if (lobbyId == 0 || !Initialize())
 			return;
 
 		const uint32_t now = GetTickCount();
-		if (m_lastPublishMs != 0 && now - m_lastPublishMs < kPublishRetryMs)
-			return;
-
-		m_lastPublishMs = now;
 		void* const matchmaking = SafeCallAccessor(g_matchmakingAccessor);
 		if (matchmaking == nullptr)
 			return;
 
-		if (SafeSetLobbyMemberData(matchmaking, lobbyId, m_game->lobbyGekkoKey, enabled ? "1" : "0"))
-			m_publishedState = desired;
+		const char* const desiredValue = enabled ? "1" : "0";
+		const uint64_t localId = QueryLocalSteamId();
+
+		// Steam clears member data on leave without always changing lobbyId across a quick leave/rejoin.
+		if (m_publishedState == desired && localId != 0 && g_getLobbyMemberData != nullptr &&
+			g_getNumLobbyMembers != nullptr && g_getLobbyMemberByIndex != nullptr &&
+			now - m_lastPublishMs >= kPublishRetryMs)
+		{
+			m_lastPublishMs = now;
+			if (SafeIsLobbyMember(matchmaking, lobbyId, localId))
+			{
+				const char* const current = SafeGetLobbyMemberValue(matchmaking, lobbyId, localId, m_game->lobbyGekkoKey);
+				if (current == nullptr || strcmp(current, desiredValue) != 0)
+				{
+					m_publishedState = -1;
+					m_lastPublishMs = 0;
+				}
+			}
+		}
+
+		if (m_publishedState != desired && g_setLobbyMemberData != nullptr &&
+			(m_lastPublishMs == 0 || now - m_lastPublishMs >= kPublishRetryMs))
+		{
+			m_lastPublishMs = now;
+			if (SafeSetLobbyMemberData(matchmaking, lobbyId, m_game->lobbyGekkoKey, desiredValue))
+				m_publishedState = desired;
+		}
+
+		if (g_getLobbyOwner != nullptr && g_setLobbyData != nullptr &&
+			(m_lastOwnerPublishMs == 0 || now - m_lastOwnerPublishMs >= kPublishRetryMs))
+		{
+			m_lastOwnerPublishMs = now;
+			if (localId != 0 && SafeGetLobbyOwner(matchmaking, lobbyId) == localId)
+			{
+				bool ownerNeedsPublish = m_publishedOwnerLobby != lobbyId || m_publishedOwnerState != desired;
+				if (!ownerNeedsPublish && g_getLobbyData != nullptr)
+				{
+					const char* const current = SafeGetLobbyValue(matchmaking, lobbyId, m_game->lobbyGekkoKey);
+					ownerNeedsPublish = current == nullptr || strcmp(current, desiredValue) != 0;
+				}
+				if (ownerNeedsPublish && SafeSetLobbyData(matchmaking, lobbyId, m_game->lobbyGekkoKey, desiredValue))
+				{
+					m_publishedOwnerLobby = lobbyId;
+					m_publishedOwnerState = desired;
+				}
+			}
+		}
 	}
 
 	Domain::LobbyPeerKnowledge SteamTransport::QueryLobbyPeer(uint64_t lobbyId, uint64_t peerSteamId)
@@ -309,6 +468,31 @@ namespace GekkoAddon::Infra
 		}
 	}
 
+	uint64_t SteamTransport::QueryLocalSteamId()
+	{
+		if (!Initialize() || g_userAccessor == nullptr || g_getSteamId == nullptr)
+			return 0;
+
+		void* const user = SafeCallAccessor(g_userAccessor);
+		return user != nullptr ? SafeGetSteamId(user) : 0;
+	}
+
+	bool SteamTransport::SearchLobbyOwnerHasGekko(uint64_t ownerSteamId, int lobbyCount)
+	{
+		if (ownerSteamId == 0 || lobbyCount <= 0 || !Initialize() ||
+			g_getLobbyByIndex == nullptr || g_getLobbyOwner == nullptr || g_getLobbyData == nullptr)
+		{
+			return false;
+		}
+
+		void* const matchmaking = SafeCallAccessor(g_matchmakingAccessor);
+		if (matchmaking == nullptr)
+			return false;
+
+		return SafeSearchLobbyOwnerHasKey(matchmaking, ownerSteamId, m_game->lobbyOwnerKey,
+			m_game->lobbyGekkoKey);
+	}
+
 	bool SteamTransport::SendNegotiation(const Domain::WirePacket& packet)
 	{
 		return Initialize() && SendChannel(m_peer, &packet, static_cast<int>(sizeof(packet)), kNegotiationChannel);
@@ -364,9 +548,31 @@ namespace GekkoAddon::Infra
 		return false;
 	}
 
+	bool SteamTransport::SendGgpo(uint64_t targetSteamId, const void* data, int length)
+	{
+		return Initialize() && SendChannel(targetSteamId, data, length, kGgpoChannel);
+	}
+
+	bool SteamTransport::ReceiveGgpo(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender)
+	{
+		if (!Initialize())
+			return false;
+
+		bool usable = false;
+		for (int n = 0; n < kMaxDrainPerPoll; ++n)
+		{
+			if (!PopChannel(buffer, capacity, outSize, outSender, usable, kGgpoChannel))
+				return false;
+
+			if (usable)
+				return true;
+		}
+		return false;
+	}
+
 	int64_t SteamTransport::NowUs() const
 	{
-		return QpcNowUs();
+		return Clock::NowUs();
 	}
 
 	void SteamTransport::DrainSessionChannels()

@@ -12,7 +12,9 @@ namespace GekkoAddon::Domain
 		static constexpr int kMinSamplesForAdapt = 12;
 		static constexpr int kTailSafetyFrames = 6;
 
-		void Reset(int initialDelay, int initialWindow, bool autoDelayEnabled);
+		static constexpr double kAutoMax2RttHysteresisMs = 10.0;
+
+		void Reset(int initialDelay, int initialWindow, bool autoDelayEnabled, bool autoMax2 = false);
 		void AddRttSampleMs(double rttMs);
 		void NotifyStall();
 
@@ -31,6 +33,7 @@ namespace GekkoAddon::Domain
 		int m_currentWindow = 8;
 		int m_stallFloorBonus = 0;
 		bool m_autoDelay = true;
+		bool m_autoMax2 = false;
 		int m_lastRoundIndex = -1;
 		int m_samples = 0;
 	};

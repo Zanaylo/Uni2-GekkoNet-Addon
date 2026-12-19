@@ -126,7 +126,7 @@ namespace Gekko {
         static const u64 DISCONNECT_TIMEOUT = 5000;
         static const u64 DISCONNECT_MSG_DELAY = 200;
         static const u64 DISCONNECT_CLAIM_HOLD = 2000;
-        static const u64 SYNC_MSG_DELAY = 200;
+        static const u64 SYNC_MSG_DELAY = 100;
         static const u64 NET_CHECK_DELAY = 250;
         static const u64 INPUT_RETRY_INTERVAL = 16;
         static const u64 INPUT_RETRY_IDLE_INTERVAL = 60;

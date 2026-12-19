@@ -33,7 +33,8 @@ namespace GekkoAddon::Domain
 		m_localSteamId = localSteamId;
 		m_remoteSteamId = remoteSteamId;
 		m_startedAtMs = nowMs;
-		m_timeoutMs = knowledge == LobbyPeerKnowledge::HasGekkoNet ? kKnownPeerTimeoutMs : kUnknownPeerTimeoutMs;
+		m_knownPeer = knowledge == LobbyPeerKnowledge::HasGekkoNet;
+		m_timeoutMs = m_knownPeer ? kKnownPeerTimeoutMs : kUnknownPeerTimeoutMs;
 
 		if (!enabled)
 		{
@@ -65,6 +66,7 @@ namespace GekkoAddon::Domain
 		}
 
 		m_probe.Add(static_cast<uint32_t>(rttMs));
+		m_seededPing = true;
 	}
 
 	bool NegotiationProtocol::Parse(const void* data, int size, WirePacket& out)
@@ -110,10 +112,14 @@ namespace GekkoAddon::Domain
 
 	bool NegotiationProtocol::IsFromPeer(const WirePacket& packet, uint64_t fromSteamId) const
 	{
-		if (fromSteamId != m_remoteSteamId || packet.senderSteamId != fromSteamId)
+		if (fromSteamId != m_remoteSteamId)
 			return false;
 
-		return packet.targetSteamId == 0 || packet.targetSteamId == m_localSteamId;
+		// Steam authenticates fromSteamId; a peer whose host failed to read its own ID sends 0.
+		if (packet.senderSteamId != 0 && packet.senderSteamId != fromSteamId)
+			return false;
+
+		return packet.targetSteamId == 0 || m_localSteamId == 0 || packet.targetSteamId == m_localSteamId;
 	}
 
 	bool NegotiationProtocol::IsProbing(uint32_t nowMs) const
@@ -172,17 +178,21 @@ namespace GekkoAddon::Domain
 		if (m_mode != Core::BackendMode::Negotiating && m_mode != Core::BackendMode::GekkoNet)
 			return out;
 
-		if (!IsFromPeer(packet, fromSteamId))
+		if (fromSteamId != m_remoteSteamId)
 			return out;
 
 		const bool negotiating = m_mode == Core::BackendMode::Negotiating;
 
+		// Check version before reading sender/target fields whose offsets shifted in v3.
 		if (packet.version != static_cast<uint16_t>(Core::kProtocolVersion))
 		{
 			if (negotiating)
 				Fail(Core::FallbackReason::ProtocolMismatch);
 			return out;
 		}
+
+		if (!IsFromPeer(packet, fromSteamId))
+			return out;
 
 		const auto kind = static_cast<WireKind>(packet.kind);
 
@@ -248,11 +258,26 @@ namespace GekkoAddon::Domain
 			return out;
 		}
 
-		if (!m_heardPeer)
+		if (m_knownPeer && m_seededPing && !m_committed)
+		{
+			m_committed = true;
+			out.Push(BuildCommit());
+			MarkSent(nowMs);
+			TryFinish();
+			return out;
+		}
+
+		if (!m_committed && !m_heardPeer)
 		{
 			if (IsSendDue(nowMs, kHelloIntervalMs))
 			{
 				out.Push(Build(WireKind::Hello));
+				if (m_probe.Count() < kProbeSamples)
+				{
+					WirePacket ping = Build(WireKind::Ping);
+					ping.stamp = nowMs;
+					out.Push(ping);
+				}
 				MarkSent(nowMs);
 			}
 			return out;

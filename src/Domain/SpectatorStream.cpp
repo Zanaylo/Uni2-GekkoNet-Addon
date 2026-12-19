@@ -6,6 +6,18 @@
 
 namespace
 {
+	constexpr uint16_t kUnknownTuningNibble = 0xFu;
+
+	uint16_t PackTuningNibble(int8_t value)
+	{
+		return (value >= 0 && value <= 14) ? static_cast<uint16_t>(value) : kUnknownTuningNibble;
+	}
+
+	int8_t UnpackTuningNibble(uint16_t nibble)
+	{
+		return nibble < kUnknownTuningNibble ? static_cast<int8_t>(nibble) : static_cast<int8_t>(-1);
+	}
+
 	void DeltaEncode(const uint8_t* src, size_t bytes, size_t stride, std::vector<uint8_t>& out)
 	{
 		out.resize(bytes);
@@ -69,6 +81,54 @@ namespace GekkoAddon::Domain
 		h.senderSteamId = senderSteamId;
 		h.startFrame = frame;
 		return h;
+	}
+
+	SpectatorHeader SpectatorCodec::MakePeerTuning(uint64_t senderSteamId, int8_t delay, int8_t runahead)
+	{
+		SpectatorHeader h = MakeControl(SpectatorPacketKind::PeerTuning, senderSteamId, 0);
+		h.flags = kSpectatorFlagHasTuning;
+		h.frameCount = static_cast<uint16_t>(PackTuningNibble(delay) | (PackTuningNibble(runahead) << 4));
+		return h;
+	}
+
+	bool SpectatorCodec::ParsePeerTuning(const void* data, size_t size, uint64_t& outSender,
+		int8_t& outDelay, int8_t& outRunahead)
+	{
+		SpectatorHeader h = {};
+		if (!ParseHeader(data, size, h) ||
+			h.kind != static_cast<uint8_t>(SpectatorPacketKind::PeerTuning) ||
+			(h.flags & kSpectatorFlagHasTuning) == 0)
+		{
+			return false;
+		}
+
+		const int8_t delay = UnpackTuningNibble(h.frameCount & 0xFu);
+		if (delay < 0)
+			return false;
+
+		outSender = h.senderSteamId;
+		outDelay = delay;
+		outRunahead = UnpackTuningNibble((h.frameCount >> 4) & 0xFu);
+		return true;
+	}
+
+	uint16_t SpectatorCodec::PackMatchTuning(const SpectatorMatchTuning& tuning)
+	{
+		return static_cast<uint16_t>(
+			PackTuningNibble(tuning.p1Delay) |
+			(PackTuningNibble(tuning.p1Runahead) << 4) |
+			(PackTuningNibble(tuning.p2Delay) << 8) |
+			(PackTuningNibble(tuning.p2Runahead) << 12));
+	}
+
+	SpectatorMatchTuning SpectatorCodec::UnpackMatchTuning(uint16_t packed)
+	{
+		SpectatorMatchTuning tuning;
+		tuning.p1Delay = UnpackTuningNibble(packed & 0xFu);
+		tuning.p1Runahead = UnpackTuningNibble((packed >> 4) & 0xFu);
+		tuning.p2Delay = UnpackTuningNibble((packed >> 8) & 0xFu);
+		tuning.p2Runahead = UnpackTuningNibble((packed >> 12) & 0xFu);
+		return tuning;
 	}
 
 	bool SpectatorCodec::ParseHeader(const void* data, size_t size, SpectatorHeader& outHeader)
@@ -179,8 +239,32 @@ namespace GekkoAddon::Domain
 	void SpectatorHostStream::Reset(uint64_t localSteamId)
 	{
 		m_localSteamId = localSteamId;
+		m_matchTuning = {};
 		m_viewers.clear();
 		m_bytesSent = 0;
+	}
+
+	void SpectatorHostStream::SetMatchTuning(const SpectatorMatchTuning& tuning)
+	{
+		if (m_matchTuning == tuning)
+			return;
+
+		m_matchTuning = tuning;
+		for (Viewer& v : m_viewers)
+			v.tuningDirty = true;
+	}
+
+	SpectatorHeader SpectatorHostStream::MakeJoinAccept(int confirmedFrame) const
+	{
+		SpectatorHeader accept = SpectatorCodec::MakeControl(
+			SpectatorPacketKind::JoinAccept, m_localSteamId, confirmedFrame);
+		if (m_matchTuning.HasAny())
+		{
+			accept.flags = kSpectatorFlagHasTuning;
+			accept.frameCount = SpectatorCodec::PackMatchTuning(m_matchTuning);
+			accept.payloadBytes = m_matchTuning.pingMs;
+		}
+		return accept;
 	}
 
 	SpectatorHostStream::Viewer* SpectatorHostStream::Find(uint64_t steamId)
@@ -227,7 +311,8 @@ namespace GekkoAddon::Domain
 		int confirmedFrame, std::vector<OutPacket>& outReplies)
 	{
 		SpectatorHeader h = {};
-		if (!SpectatorCodec::ParseHeader(data, size, h) || fromSteamId == 0 || h.senderSteamId != fromSteamId)
+		if (!SpectatorCodec::ParseHeader(data, size, h) || fromSteamId == 0 ||
+			(h.senderSteamId != 0 && h.senderSteamId != fromSteamId))
 			return false;
 
 		const auto kind = static_cast<SpectatorPacketKind>(h.kind);
@@ -242,10 +327,10 @@ namespace GekkoAddon::Domain
 				return true;
 
 			viewer->acceptSent = true;
+			viewer->tuningDirty = false;
 			viewer->lastAcceptMs = nowMs;
 
-			const SpectatorHeader accept = SpectatorCodec::MakeControl(
-				SpectatorPacketKind::JoinAccept, m_localSteamId, confirmedFrame);
+			const SpectatorHeader accept = MakeJoinAccept(confirmedFrame);
 			OutPacket reply;
 			reply.targetSteamId = fromSteamId;
 			reply.bytes.resize(sizeof(accept));
@@ -307,6 +392,18 @@ namespace GekkoAddon::Domain
 		{
 			RewindIfStalled(v, nowMs);
 
+			if (v.tuningDirty && m_matchTuning.HasAny())
+			{
+				const SpectatorHeader accept = MakeJoinAccept(confirmedFrame);
+				OutPacket pkt;
+				pkt.targetSteamId = v.steamId;
+				pkt.bytes.resize(sizeof(accept));
+				memcpy(pkt.bytes.data(), &accept, sizeof(accept));
+				m_bytesSent += pkt.bytes.size();
+				v.tuningDirty = false;
+				outPackets.push_back(std::move(pkt));
+			}
+
 			const bool catchingUp = (confirmedFrame - v.ackedFrame) > SpectatorCodec::kMaxBatchFrames;
 			const uint32_t interval = catchingUp ? kCatchUpIntervalMs : kLiveIntervalMs;
 			if (v.lastSendMs != 0 && nowMs - v.lastSendMs < interval)
@@ -317,7 +414,22 @@ namespace GekkoAddon::Domain
 			// (seen at 240 ms ping with 2-9% loss), so a live batch repeats everything not acknowledged yet.
 			const int startFrame = (catchingUp ? v.sentThrough : v.ackedFrame) + 1;
 			if (startFrame > windowEnd)
+			{
+				// Keep viewers alive while confirmedFrame pauses on post-match/rematch screens.
+				if (v.lastSendMs != 0 && nowMs - v.lastSendMs >= kKeepaliveIntervalMs)
+				{
+					const SpectatorHeader keepalive = MakeJoinAccept(confirmedFrame);
+					OutPacket pkt;
+					pkt.targetSteamId = v.steamId;
+					pkt.bytes.resize(sizeof(keepalive));
+					memcpy(pkt.bytes.data(), &keepalive, sizeof(keepalive));
+					m_bytesSent += pkt.bytes.size();
+					v.lastSendMs = nowMs;
+					v.tuningDirty = false;
+					outPackets.push_back(std::move(pkt));
+				}
 				continue;
+			}
 
 			const int batches = catchingUp ? 2 : 1;
 			int cursor = startFrame;
@@ -345,6 +457,7 @@ namespace GekkoAddon::Domain
 	{
 		m_localSteamId = localSteamId;
 		m_history.Allocate();
+		m_matchTuning = {};
 		m_contiguous = -1;
 		m_playFrame = 0;
 		m_hostConfirmed = -1;
@@ -359,7 +472,8 @@ namespace GekkoAddon::Domain
 	bool SpectatorViewerBuffer::OnPacket(const void* data, size_t size, uint64_t fromSteamId)
 	{
 		SpectatorHeader h = {};
-		if (!SpectatorCodec::ParseHeader(data, size, h) || fromSteamId == 0 || h.senderSteamId != fromSteamId)
+		if (!SpectatorCodec::ParseHeader(data, size, h) || fromSteamId == 0 ||
+			(h.senderSteamId != 0 && h.senderSteamId != fromSteamId))
 			return false;
 
 		const auto kind = static_cast<SpectatorPacketKind>(h.kind);
@@ -367,6 +481,11 @@ namespace GekkoAddon::Domain
 		{
 			m_accepted = true;
 			m_hostConfirmed = (std::max)(m_hostConfirmed, h.startFrame);
+			if ((h.flags & kSpectatorFlagHasTuning) != 0)
+			{
+				m_matchTuning = SpectatorCodec::UnpackMatchTuning(h.frameCount);
+				m_matchTuning.pingMs = h.payloadBytes;
+			}
 			return true;
 		}
 
@@ -422,6 +541,16 @@ namespace GekkoAddon::Domain
 		return m_contiguous >= m_playFrame ? (m_contiguous - m_playFrame + 1) : 0;
 	}
 
+	int SpectatorViewerBuffer::CatchUpReportFrames() const
+	{
+		// Host SpectatorCatchUp hurries at >= 8 frames behind and drains down to 2; expose backlog
+		// only while this buffer's own hysteresis wants catch-up so the jitter cushion stays intact.
+		if (!m_catchingUp)
+			return 0;
+
+		return (std::max)(8, BufferedFrames());
+	}
+
 	bool SpectatorViewerBuffer::ReadyToPlay() const
 	{
 		if (m_playing)
@@ -468,7 +597,8 @@ namespace GekkoAddon::Domain
 		if (!changed && m_lastAckMs != 0 && nowMs - m_lastAckMs < kAckIntervalMs)
 			return false;
 
-		if (m_lastAckMs != 0 && nowMs - m_lastAckMs < 40)
+		const uint32_t minAckSpacingMs = m_catchingUp ? 20u : 40u;
+		if (m_lastAckMs != 0 && nowMs - m_lastAckMs < minAckSpacingMs)
 			return false;
 
 		m_lastAckMs = nowMs;

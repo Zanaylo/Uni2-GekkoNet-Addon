@@ -18,16 +18,22 @@ namespace GekkoAddon::Domain
 		static constexpr int kMinDelay = 1;
 		static constexpr int kMaxAutoDelay = 3;
 		static constexpr int kMaxDelay = 4;
-		static constexpr int kMaxRunahead = 4;
-		static constexpr int kMaxTotalDelay = 8;
+		static constexpr int kMaxRunahead = 8;
+		static constexpr int kMaxTotalDelay = 12;
+		static constexpr int kAutoMax2Delay = 2;
+		static constexpr int kAutoMax2HighDelay = 3;
+		static constexpr int kAutoMax2HighRttMs = 300;
+		static constexpr int kAutoMax2MaxRunahead = 4;
 		static constexpr int kWindowMarginFrames = 6;
 		static constexpr int kMinWindow = 6;
 		static constexpr int kMaxWindow = 15;
 
 		static Tuning ForLink(const LinkQuality& link);
-		static int ResolveDelay(int configuredDelay, const Tuning& tuning);
+		static bool IsAutoDelay(int configuredDelay) { return configuredDelay < 0; }
+		static int ResolveDelay(int configuredDelay, const Tuning& tuning, const LinkQuality& link = {});
 		static int ResolvePredictionWindow(const LinkQuality& link, int effectiveDelay);
 		static int ResolveRunahead(int configuredRunahead, const LinkQuality& link, int effectiveDelay);
+		static int ResolveAutoMax2Runahead(const LinkQuality& link, int effectiveDelay);
 		static int ParseDelaySetting(const char* text);
 		static int ParseRunaheadSetting(const char* text);
 	};

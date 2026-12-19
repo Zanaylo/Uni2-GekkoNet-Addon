@@ -138,6 +138,8 @@ namespace GekkoAddon::Infra
 
 		g_messagesAccessor = Export<AccessorFn>(steam, "SteamAPI_SteamNetworkingMessages_SteamAPI_v002");
 		g_utilsAccessor = Export<AccessorFn>(steam, "SteamAPI_SteamNetworkingUtils_SteamAPI_v004");
+		if (g_utilsAccessor == nullptr)
+			g_utilsAccessor = Export<AccessorFn>(steam, "SteamAPI_SteamNetworkingUtils_SteamAPI_v003"); // MBTL ships v003; UNI2 ships v004.
 		g_sendToUser = Export<SendMessageToUserFn>(steam, "SteamAPI_ISteamNetworkingMessages_SendMessageToUser");
 		g_receiveMessages = Export<ReceiveMessagesFn>(steam, "SteamAPI_ISteamNetworkingMessages_ReceiveMessagesOnChannel");
 		g_getConnInfo = Export<GetConnectionInfoFn>(steam, "SteamAPI_ISteamNetworkingMessages_GetSessionConnectionInfo");

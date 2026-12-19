@@ -285,7 +285,7 @@ namespace Gekko {
         const u64 NET_HEALTH_REPLY_INTERVAL_MS = 100;
         const u64 MAX_PLAUSIBLE_RTT_MS = 2000;
         const i16 MAX_FRAME_ADVANTAGE_Q4 = 32 * 16;
-	    const u32 NUM_TO_SYNC = 4;
+	    const u32 NUM_TO_SYNC = 1;
 		const u8 NUM_DISCONNECT_MSGS = 5;
 
         const u32 SPECTATOR_STATE_CHUNK_SIZE = 900;

@@ -7,20 +7,22 @@ namespace GekkoAddon::Infra
 {
 	uint64_t GameMemory::ReadLobbyId(const Core::AddonHost& host, const GameBinding& game)
 	{
-		if (game.profile != &kUni2Profile)
-			return host.GetLobbyId();
+		const uintptr_t rva = game.profile == &kUni2Profile
+			? GameOffsets::kSessionManagerLobbyId
+			: MbtlOffsets::kSessionManagerLobbyId;
+		const uintptr_t addr = host.RvaToAddress(rva);
+		if (addr != 0)
+		{
+			uint32_t low = 0;
+			uint32_t high = 0;
+			if (!host.ReadValue(addr, low) || !host.ReadValue(addr + 4, high))
+				return 0;
 
-		const uintptr_t addr = host.RvaToAddress(GameOffsets::kSessionManagerLobbyId);
-		if (addr == 0)
-			return 0;
+			const uint64_t id = Core::CombineSteamId(low, high);
+			return Core::IsLobbySteamId(id) ? id : 0;
+		}
 
-		uint32_t low = 0;
-		uint32_t high = 0;
-		if (!host.ReadValue(addr, low) || !host.ReadValue(addr + 4, high))
-			return 0;
-
-		const uint64_t id = Core::CombineSteamId(low, high);
-		return Core::IsLobbySteamId(id) ? id : 0;
+		return game.profile != &kUni2Profile ? host.GetLobbyId() : 0;
 	}
 
 	bool GameMemory::ReadSessionDescription(const Core::AddonHost& host, const GameBinding& game, void* holder,
@@ -62,6 +64,19 @@ namespace GekkoAddon::Infra
 		}
 
 		return true;
+	}
+
+	bool GameMemory::CopySessionDescription(const Core::AddonHost& host, const GameBinding& game, void* holder,
+		uint8_t (&out)[Core::kMaxDescriptionBytes])
+	{
+		uintptr_t descAddr = 0;
+		if (holder == nullptr || game.profile == nullptr ||
+			!host.ReadValue(reinterpret_cast<uintptr_t>(holder), descAddr) || descAddr == 0)
+		{
+			return false;
+		}
+
+		return host.ReadMemory(out, descAddr, game.profile->description.bytes);
 	}
 
 	void* GameMemory::ReadGgpoSession(const Core::AddonHost& host, const GameBinding& game)

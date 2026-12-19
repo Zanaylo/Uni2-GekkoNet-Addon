@@ -16,6 +16,7 @@ namespace GekkoAddon::Infra
 		uintptr_t remoteSteamId;
 		uintptr_t spectatorSteamId;
 		uintptr_t spectatorCount;
+		size_t bytes;
 	};
 
 	struct GameProfile
@@ -23,6 +24,7 @@ namespace GekkoAddon::Infra
 		const char* id;
 		const char* lobbyGekkoKey;
 		const char* lobbyModKey;
+		const char* lobbyOwnerKey;
 		GgpoWire ggpoWire;
 		bool addPlayerTakesSteamId;
 		size_t peer2PeerAllocationBytes;

@@ -11,6 +11,7 @@ namespace GekkoAddon::Infra
 		static constexpr int kNegotiationChannel = 0x474B;
 		static constexpr int kGekkoChannel = 0x474C;
 		static constexpr int kSpectatorChannel = 0x474D;
+		static constexpr int kPresenceChannel = 0x474E;
 
 		void UseGame(const GameProfile& game) override { m_game = &game; }
 		bool Initialize() override;
@@ -28,6 +29,9 @@ namespace GekkoAddon::Infra
 		bool SendSpectator(uint64_t targetSteamId, const void* data, int length) override;
 		bool ReceiveSpectator(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender) override;
 
+		bool SendGgpo(uint64_t targetSteamId, const void* data, int length) override;
+		bool ReceiveGgpo(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender) override;
+
 		int64_t NowUs() const override;
 
 		bool HasGgpoTraffic() override;
@@ -37,6 +41,8 @@ namespace GekkoAddon::Infra
 		bool PopChannel(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender,
 			bool& outUsable, int channel) const;
 		void DrainChannel(int channel) const;
+		uint64_t QueryLocalSteamId();
+		bool SearchLobbyOwnerHasGekko(uint64_t ownerSteamId, int lobbyCount);
 
 		static SteamTransport& Instance();
 
@@ -62,6 +68,9 @@ namespace GekkoAddon::Infra
 		uint64_t m_publishedLobby = 0;
 		int m_publishedState = -1;
 		uint32_t m_lastPublishMs = 0;
+		uint64_t m_publishedOwnerLobby = 0;
+		int m_publishedOwnerState = -1;
+		uint32_t m_lastOwnerPublishMs = 0;
 
 		PacketSlot m_pool[kMaxBatchPackets] = {};
 		GekkoNetResult* m_results[kMaxBatchPackets] = {};

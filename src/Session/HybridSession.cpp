@@ -18,6 +18,35 @@ namespace
 	constexpr int kMaxSpectatorPacketsPerPoll = 32;
 	// Leave travels unreliably and the session is gone right after; a viewer that misses it waits out its 15 s timeout.
 	constexpr int kLeaveRepeats = 3;
+	constexpr int kPeerTuningRepeats = 4;
+	constexpr uint32_t kPeerTuningRetryMs = 250;
+	constexpr uint32_t kSpectatorPingSyncMs = 2000;
+	constexpr uint32_t kRecentPeerRttTtlMs = 120000;
+
+	struct RecentPeerRtt
+	{
+		uint64_t steamId = 0;
+		int rttMs = 0;
+		uint32_t savedMs = 0;
+	};
+
+	RecentPeerRtt g_recentPeerRtt = {};
+
+	int ReadRecentPeerRttMs(uint64_t peerSteamId, uint32_t nowMs)
+	{
+		if (peerSteamId == 0 || g_recentPeerRtt.steamId != peerSteamId || g_recentPeerRtt.rttMs <= 0)
+			return -1;
+
+		return nowMs - g_recentPeerRtt.savedMs <= kRecentPeerRttTtlMs ? g_recentPeerRtt.rttMs : -1;
+	}
+
+	void SaveRecentPeerRttMs(uint64_t peerSteamId, int rttMs, uint32_t nowMs)
+	{
+		if (peerSteamId == 0 || rttMs <= 0 || rttMs > 2000)
+			return;
+
+		g_recentPeerRtt = { peerSteamId, rttMs, nowMs };
+	}
 
 	const char* TransportModeText(GekkoAddon::Core::TransportMode mode)
 	{
@@ -95,14 +124,29 @@ namespace GekkoAddon::Session
 		for (int i = 0; i < m_initialSpectatorCount; ++i)
 			m_initialSpectators[i] = ctx.spectatorSteamIds[i];
 
+		const int vanillaCount = (std::min)(ctx.vanillaSpectatorCount, Core::kMaxRoomSpectators);
+		if (vanillaCount > 0)
+		{
+			m_vanillaSpectators = std::make_unique<Domain::VanillaSpectatorRelay>();
+			const uint32_t nowMs = Infra::Clock::NowMs();
+			const uint16_t magic = static_cast<uint16_t>(((nowMs ^ static_cast<uint32_t>(m_localSteamId)) & 0xFFFFu) | 1u);
+			m_vanillaSpectators->Reset(magic, ctx.vanillaSpectatorSteamIds, vanillaCount, nowMs);
+		}
+
 		m_deps->transport->SetTransportMode(m_config.transportMode);
 		m_deps->transport->SetPeer(m_remoteSteamId);
 		m_deps->transport->DrainSessionChannels();
-		m_negotiation.Begin(m_localSteamId, m_remoteSteamId, m_config.enabled, ctx.lobbyKnowledge,
-			Infra::Clock::NowMs());
-		const int measuredPing = m_deps->transport->QueryMeasuredPingMs();
+		m_createdMs = Infra::Clock::NowMs();
+		m_negotiation.Begin(m_localSteamId, m_remoteSteamId, m_config.enabled, ctx.lobbyKnowledge, m_createdMs);
+		int measuredPing = m_config.transportMode != Core::TransportMode::Legacy
+			? m_deps->transport->QueryMeasuredPingMs()
+			: -1;
+		// Steam SDR briefly spikes while idle on post-match screens; keep the recent match median on rematches.
+		if (const int recentPing = ReadRecentPeerRttMs(m_remoteSteamId, m_createdMs); recentPing > 0)
+			measuredPing = measuredPing > 0 ? (std::min)(measuredPing, recentPing) : recentPing;
 		if (measuredPing > 0)
 			m_negotiation.SeedMeasuredPing(measuredPing);
+		SendAll(m_negotiation.Tick(m_createdMs, false));
 
 		if (m_callbacks.beginGame != nullptr)
 			m_callbacks.beginGame(m_gameName);
@@ -133,6 +177,24 @@ namespace GekkoAddon::Session
 				m_deps->transport->SendSpectator(viewerId, &leaveHdr, static_cast<int>(sizeof(leaveHdr)));
 		}
 
+		if (m_vanillaSpectators)
+		{
+			std::vector<Domain::VanillaSpectatorRelay::OutPacket> disconnects;
+			for (int repeat = 0; repeat < kLeaveRepeats; ++repeat)
+			{
+				disconnects.clear();
+				m_vanillaSpectators->BuildDisconnects(disconnects);
+				for (const auto& pkt : disconnects)
+				{
+					m_deps->transport->SendGgpo(
+						pkt.targetSteamId, pkt.bytes.data(), static_cast<int>(pkt.bytes.size()));
+				}
+			}
+		}
+
+		if (const double medianRtt = m_adaptive.MedianRttMs(); medianRtt > 0.0)
+			SaveRecentPeerRttMs(m_remoteSteamId, static_cast<int>(medianRtt + 0.5), Infra::Clock::NowMs());
+
 		LogSummary();
 		CloseSoundRewind();
 
@@ -162,7 +224,7 @@ namespace GekkoAddon::Session
 		out = {};
 		out.peerSteamId = m_remoteSteamId;
 		out.players = kPlayerCount;
-		out.spectators = m_spectators.ViewerCount();
+		out.spectators = m_spectators.ViewerCount() + (m_vanillaSpectators ? m_vanillaSpectators->ActiveCount() : 0);
 		out.synchronizing = m_synchronizing;
 		out.peerState = Infra::kPeerStateSyncing;
 
@@ -175,8 +237,21 @@ namespace GekkoAddon::Session
 			out.peerState = Infra::kPeerStateRunning;
 
 		ReadNetworkStats(m_gekko, m_remoteGekkoHandle, out.pingMs, out.kbpsSent);
+		if (out.pingMs <= 0)
+		{
+			if (const int sdrPing = QuerySdrPingMs(); sdrPing > 0)
+				out.pingMs = sdrPing;
+		}
 		ReadFrameAdvantage(m_gekko, out.localFramesBehind, out.remoteFramesBehind);
 		return true;
+	}
+
+	int HybridSession::QuerySdrPingMs() const
+	{
+		if (m_config.transportMode == Core::TransportMode::Legacy)
+			return -1;
+
+		return m_deps->transport->QueryMeasuredPingMs();
 	}
 
 	bool HybridSession::ReadReadout(ReadoutState& out) const
@@ -184,10 +259,24 @@ namespace GekkoAddon::Session
 		if (!m_config.showReadout || !IsGekkoActive() || m_synchronizing)
 			return false;
 
+		out = {};
 		out.inputDelay = m_effectiveDelay;
 		out.rollbackFrames = m_rollbacks.Max();
 		out.runaheadFrames = m_runahead;
+		out.matchPingMs = CurrentMatchPingMs();
 		return true;
+	}
+
+	int HybridSession::CurrentMatchPingMs() const
+	{
+		int pingMs = m_link.rttMs;
+		if (m_gekko != nullptr)
+		{
+			const float liveRtt = gekko_live_rtt_ms(m_gekko);
+			if (liveRtt > 0.0f)
+				pingMs = static_cast<int>(liveRtt + 0.5f);
+		}
+		return std::clamp(pingMs, 0, 9999);
 	}
 
 	int HybridSession::PeerGgpoHandle() const
@@ -206,10 +295,13 @@ namespace GekkoAddon::Session
 		return -1;
 	}
 
-	void HybridSession::SendAll(const Domain::Outbox& outbox) const
+	void HybridSession::SendAll(const Domain::Outbox& outbox)
 	{
 		for (int i = 0; i < outbox.count; ++i)
-			m_deps->transport->SendNegotiation(outbox.packets[i]);
+		{
+			const bool accepted = m_deps->transport->SendNegotiation(outbox.packets[i]);
+			++(accepted ? m_negotiationTally.sent : m_negotiationTally.refused);
+		}
 	}
 
 	void HybridSession::PumpNegotiation(uint32_t nowMs)
@@ -222,6 +314,11 @@ namespace GekkoAddon::Session
 			if (!m_deps->transport->ReceiveNegotiation(packet, sender))
 				break;
 
+			++m_negotiationTally.received;
+			m_negotiationTally.lastVersion = packet.version;
+			m_negotiationTally.lastKind = packet.kind;
+			m_negotiationTally.lastSender = packet.senderSteamId;
+			m_negotiationTally.lastTarget = packet.targetSteamId;
 			SendAll(m_negotiation.OnPacket(packet, sender, nowMs));
 		}
 	}
@@ -230,7 +327,8 @@ namespace GekkoAddon::Session
 	{
 		const uint32_t now = Infra::Clock::NowMs();
 		PumpNegotiation(now);
-		SendAll(m_negotiation.Tick(now, m_deps->transport->HasGgpoTraffic()));
+		PumpGgpoChannel(now);
+		SendAll(m_negotiation.Tick(now, m_sawOpponentGgpo));
 
 		if (m_negotiation.Mode() == Core::BackendMode::FallbackGgpo)
 		{
@@ -293,9 +391,12 @@ namespace GekkoAddon::Session
 
 		m_link = m_negotiation.AgreedLink();
 		m_tuning = Domain::AutoTuning::ForLink(m_link);
-		m_effectiveDelay = Domain::AutoTuning::ResolveDelay(m_config.inputDelay, m_tuning);
+		m_effectiveDelay = Domain::AutoTuning::ResolveDelay(m_config.inputDelay, m_tuning, m_link);
 		m_tuning.predictionWindow = Domain::AutoTuning::ResolvePredictionWindow(m_link, m_effectiveDelay);
-		m_runahead = Domain::AutoTuning::ResolveRunahead(m_config.runahead, m_link, m_effectiveDelay);
+		const bool autoMax2 = m_config.inputDelay == Core::kAutoMax2InputDelay;
+		m_runahead = (autoMax2 && m_config.runaheadAuto)
+			? Domain::AutoTuning::ResolveAutoMax2Runahead(m_link, m_effectiveDelay)
+			: Domain::AutoTuning::ResolveRunahead(m_config.runahead, m_link, m_effectiveDelay);
 		m_inputDelay = m_effectiveDelay + m_runahead;
 
 		GekkoConfig cfg = {};
@@ -329,7 +430,9 @@ namespace GekkoAddon::Session
 		m_lastStrideCheckFrame = 0;
 		m_lastRollbackCount = 0;
 		m_lastStallCount = 0;
-		m_adaptive.Reset(m_effectiveDelay, m_tuning.predictionWindow, m_config.inputDelay == Core::kAutoInputDelay);
+		m_adaptive.Reset(m_effectiveDelay, m_tuning.predictionWindow,
+			Domain::AutoTuning::IsAutoDelay(m_config.inputDelay),
+			m_config.inputDelay == Core::kAutoMax2InputDelay);
 		m_phaseAligner.Reset();
 
 		if (m_config.phaseAlign)
@@ -344,6 +447,11 @@ namespace GekkoAddon::Session
 		}
 
 		m_spectators.Reset(m_localSteamId);
+		m_remoteDelay = -1;
+		m_remoteRunahead = -1;
+		m_peerTuningSendsLeft = 0;
+		m_lastPeerTuningSendMs = 0;
+		m_lastSpectatorPingSyncMs = 0;
 		const uint32_t nowMs = Infra::Clock::NowMs();
 		for (int i = 0; i < m_initialSpectatorCount; ++i)
 			m_spectators.AddViewer(m_initialSpectators[i], nowMs);
@@ -363,23 +471,64 @@ namespace GekkoAddon::Session
 		gekko_set_disconnect_timeout(m_gekko,
 			m_disconnectTimeout > 0 ? static_cast<unsigned int>(m_disconnectTimeout) : kDefaultDisconnectTimeoutMs);
 
-		const bool manualDelay = m_config.inputDelay != Core::kAutoInputDelay;
+		const char* delayLabel = "manual";
+		if (m_config.inputDelay == Core::kAutoMax2InputDelay)
+			delayLabel = "auto-max2";
+		else if (m_config.inputDelay == Core::kAutoInputDelay)
+			delayLabel = "auto";
+		const int vanillaSpecs = m_vanillaSpectators ? m_vanillaSpectators->ActiveCount() : 0;
 		m_deps->host->Log(UNI2_LOG_INFO,
 			"GekkoNet: on vs %llu, round trip %d ms (jitter %d, %d samples), delay %dF (%s), runahead %d, "
-			"save stride %d, window %d, transport %s, phase align %s, spectators %d",
+			"save stride %d, window %d, transport %s, phase align %s, spectators %d (vanilla %d)",
 			static_cast<unsigned long long>(m_remoteSteamId), m_link.rttMs, m_link.jitterMs, m_link.samples,
-			m_effectiveDelay, manualDelay ? "manual" : "auto", m_runahead, m_saveStride,
+			m_effectiveDelay, delayLabel, m_runahead, m_saveStride,
 			m_tuning.predictionWindow, TransportModeText(m_config.transportMode),
-			m_phaseAligner.IsActive() ? "on" : "off", m_spectators.ViewerCount());
+			m_phaseAligner.IsActive() ? "on" : "off", m_spectators.ViewerCount(), vanillaSpecs);
 		m_deps->host->ShowToast(m_config.showToast, UNI2_TOAST_SUCCESS, "On: delay %dF, ping %d ms",
 			m_effectiveDelay, m_link.rttMs);
+		SyncSpectatorTuning();
+		QueuePeerTuningBroadcast();
+	}
+
+	void HybridSession::PumpGgpoChannel(uint32_t nowMs)
+	{
+		if (!m_synchronizing && !m_vanillaSpectators)
+			return;
+
+		if (!m_vanillaSpectators)
+		{
+			if (m_deps->transport->HasGgpoTraffic())
+				m_sawOpponentGgpo = true;
+			return;
+		}
+
+		uint32_t bytes = 0;
+		uint64_t sender = 0;
+		for (int n = 0; n < kMaxSpectatorPacketsPerPoll; ++n)
+		{
+			if (!m_deps->transport->ReceiveGgpo(m_spectatorRxBuf, sizeof(m_spectatorRxBuf), bytes, sender))
+				break;
+
+			if (sender == m_remoteSteamId)
+			{
+				m_sawOpponentGgpo = true;
+				continue;
+			}
+
+			m_vanillaOut.clear();
+			m_vanillaSpectators->OnPacket(sender, m_spectatorRxBuf, bytes, nowMs, m_vanillaOut);
+			for (const auto& pkt : m_vanillaOut)
+				m_deps->transport->SendGgpo(pkt.targetSteamId, pkt.bytes.data(), static_cast<int>(pkt.bytes.size()));
+		}
 	}
 
 	void HybridSession::PollGekko()
 	{
-		PumpNegotiation(Infra::Clock::NowMs());
+		const uint32_t nowMs = Infra::Clock::NowMs();
+		PumpNegotiation(nowMs);
+		PumpGgpoChannel(nowMs);
 
-		if (m_synchronizing && m_deps->transport->HasGgpoTraffic())
+		if (m_synchronizing && m_sawOpponentGgpo)
 		{
 			FallbackToPeer2Peer(this, Core::FallbackReason::Channel1GgpoTraffic);
 			return;
@@ -413,6 +562,35 @@ namespace GekkoAddon::Session
 		return m_lobbyId != 0 && m_deps->transport->IsLobbyMember(m_lobbyId, senderSteamId);
 	}
 
+	void HybridSession::SyncSpectatorTuning()
+	{
+		Domain::SpectatorMatchTuning tuning;
+		const auto localDelay = static_cast<int8_t>(std::clamp(m_effectiveDelay, 0, 14));
+		const auto localRunahead = static_cast<int8_t>(std::clamp(m_runahead, 0, 14));
+		if (m_localGgpoHandle == 1)
+		{
+			tuning.p1Delay = localDelay;
+			tuning.p1Runahead = localRunahead;
+			tuning.p2Delay = m_remoteDelay;
+			tuning.p2Runahead = m_remoteRunahead;
+		}
+		else
+		{
+			tuning.p1Delay = m_remoteDelay;
+			tuning.p1Runahead = m_remoteRunahead;
+			tuning.p2Delay = localDelay;
+			tuning.p2Runahead = localRunahead;
+		}
+		tuning.pingMs = static_cast<uint16_t>(CurrentMatchPingMs());
+		m_spectators.SetMatchTuning(tuning);
+	}
+
+	void HybridSession::QueuePeerTuningBroadcast()
+	{
+		m_peerTuningSendsLeft = kPeerTuningRepeats;
+		m_lastPeerTuningSendMs = 0;
+	}
+
 	void HybridSession::PumpSpectators()
 	{
 		if (!IsGekkoActive() || m_synchronizing)
@@ -421,12 +599,42 @@ namespace GekkoAddon::Session
 		const uint32_t nowMs = Infra::Clock::NowMs();
 		const int confirmed = GetConfirmedFrame();
 
+		if (m_peerTuningSendsLeft > 0 && m_remoteSteamId != 0 &&
+			(m_lastPeerTuningSendMs == 0 || nowMs - m_lastPeerTuningSendMs >= kPeerTuningRetryMs))
+		{
+			const Domain::SpectatorHeader pkt = Domain::SpectatorCodec::MakePeerTuning(
+				m_localSteamId,
+				static_cast<int8_t>(std::clamp(m_effectiveDelay, 0, 14)),
+				static_cast<int8_t>(std::clamp(m_runahead, 0, 14)));
+			m_deps->transport->SendSpectator(m_remoteSteamId, &pkt, static_cast<int>(sizeof(pkt)));
+			m_lastPeerTuningSendMs = nowMs;
+			--m_peerTuningSendsLeft;
+		}
+
 		uint32_t bytes = 0;
 		uint64_t sender = 0;
 		for (int n = 0; n < kMaxSpectatorPacketsPerPoll; ++n)
 		{
 			if (!m_deps->transport->ReceiveSpectator(m_spectatorRxBuf, sizeof(m_spectatorRxBuf), bytes, sender))
 				break;
+
+			if (sender == m_remoteSteamId)
+			{
+				uint64_t pktSender = 0;
+				int8_t delay = -1;
+				int8_t runahead = -1;
+				if (Domain::SpectatorCodec::ParsePeerTuning(m_spectatorRxBuf, bytes, pktSender, delay, runahead) &&
+					(pktSender == 0 || pktSender == sender))
+				{
+					if (m_remoteDelay != delay || m_remoteRunahead != runahead)
+					{
+						m_remoteDelay = delay;
+						m_remoteRunahead = runahead;
+						SyncSpectatorTuning();
+					}
+				}
+				continue;
+			}
 
 			if (!IsAuthorizedSpectator(sender))
 				continue;
@@ -442,8 +650,22 @@ namespace GekkoAddon::Session
 			}
 		}
 
+		if (m_vanillaSpectators && confirmed >= 0)
+		{
+			m_vanillaOut.clear();
+			m_vanillaSpectators->Pump(m_history, confirmed, nowMs, m_vanillaOut);
+			for (const auto& pkt : m_vanillaOut)
+				m_deps->transport->SendGgpo(pkt.targetSteamId, pkt.bytes.data(), static_cast<int>(pkt.bytes.size()));
+		}
+
 		if (m_spectators.ViewerCount() == 0 || confirmed < 0)
 			return;
+
+		if (m_lastSpectatorPingSyncMs == 0 || nowMs - m_lastSpectatorPingSyncMs >= kSpectatorPingSyncMs)
+		{
+			m_lastSpectatorPingSyncMs = nowMs;
+			SyncSpectatorTuning();
+		}
 
 		m_spectatorOut.clear();
 		m_spectators.Pump(m_history, confirmed, nowMs, m_spectatorOut);
@@ -470,7 +692,7 @@ namespace GekkoAddon::Session
 			}
 		}
 
-		if (m_config.roundDelayAdapt && m_config.inputDelay == Core::kAutoInputDelay)
+		if (m_config.roundDelayAdapt && Domain::AutoTuning::IsAutoDelay(m_config.inputDelay))
 		{
 			const int roundIndex = m_deps->host->GetRoundIndex();
 			const int newDelay = m_adaptive.EvaluateRoundBoundaryDelay(roundIndex);
@@ -482,6 +704,8 @@ namespace GekkoAddon::Session
 				m_deps->host->Log(UNI2_LOG_INFO,
 					"GekkoNet: round %d delay adapted to %dF (RTT P50=%.0f ms, P99=%.0f ms)",
 					roundIndex, m_effectiveDelay, m_adaptive.MedianRttMs(), m_adaptive.TailP99RttMs());
+				SyncSpectatorTuning();
+				QueuePeerTuningBroadcast();
 			}
 		}
 
@@ -815,6 +1039,26 @@ namespace GekkoAddon::Session
 			static_cast<long long>(m_phaseAligner.CurrentOffsetNs()));
 	}
 
+	void HybridSession::LogNegotiation() const
+	{
+		m_deps->host->Log(UNI2_LOG_INFO,
+			"GekkoNet: negotiation lasted %u ms as %llu: %d sent, %d refused by Steam, %d received, opponent %s, "
+			"Steam ping %d ms",
+			Infra::Clock::NowMs() - m_createdMs, static_cast<unsigned long long>(m_localSteamId),
+			m_negotiationTally.sent, m_negotiationTally.refused, m_negotiationTally.received,
+			m_negotiation.HeardPeer() ? "heard" : "never heard", m_deps->transport->QueryMeasuredPingMs());
+
+		if (m_negotiationTally.received > 0 && !m_negotiation.HeardPeer())
+		{
+			m_deps->host->Log(UNI2_LOG_INFO,
+				"GekkoNet: last ignored packet: version %u, kind %u, sender %llu, target %llu",
+				static_cast<unsigned>(m_negotiationTally.lastVersion),
+				static_cast<unsigned>(m_negotiationTally.lastKind),
+				static_cast<unsigned long long>(m_negotiationTally.lastSender),
+				static_cast<unsigned long long>(m_negotiationTally.lastTarget));
+		}
+	}
+
 	void HybridSession::FallbackToPeer2Peer(HybridSession* self, Core::FallbackReason reason)
 	{
 		const SessionDependencies* const deps = self->m_deps;
@@ -842,6 +1086,7 @@ namespace GekkoAddon::Session
 
 		deps->host->Log(UNI2_LOG_INFO, "GekkoNet: using GGPO vs %llu (%s)",
 			static_cast<unsigned long long>(remoteId), Core::FallbackReasonText(reason));
+		self->LogNegotiation();
 		deps->host->ShowToast(showToast, UNI2_TOAST_INFO, "Using GGPO: %s", Core::FallbackReasonText(reason));
 
 		void* const rawBlock = self;
@@ -1053,6 +1298,11 @@ namespace GekkoAddon::Session
 			return Infra::kGgpoOk;
 
 		ReadNetworkStats(self->m_gekko, self->m_remoteGekkoHandle, stats->network.ping, stats->network.kbpsSent);
+		if (stats->network.ping <= 0)
+		{
+			if (const int sdrPing = self->QuerySdrPingMs(); sdrPing > 0)
+				stats->network.ping = sdrPing;
+		}
 		ReadFrameAdvantage(self->m_gekko, stats->timesync.localFramesBehind, stats->timesync.remoteFramesBehind);
 		return Infra::kGgpoOk;
 	}

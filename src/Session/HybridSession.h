@@ -11,6 +11,7 @@
 #include "Domain/RollbackWindow.h"
 #include "Domain/SoundRewind.h"
 #include "Domain/SpectatorStream.h"
+#include "Domain/VanillaSpectatorRelay.h"
 #include "Infra/GameOffsets.h"
 #include "Infra/GgpoAbi.h"
 #include "Session/SessionContext.h"
@@ -20,15 +21,22 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace GekkoAddon::Session
 {
 	struct ReadoutState
 	{
+		bool isSpectator = false;
 		int inputDelay = 0;
 		int rollbackFrames = 0;
 		int runaheadFrames = 0;
+		int p1Delay = -1;
+		int p1Runahead = -1;
+		int p2Delay = -1;
+		int p2Runahead = -1;
+		int matchPingMs = 0;
 	};
 
 	class HybridSession
@@ -51,6 +59,7 @@ namespace GekkoAddon::Session
 		bool ReadConfirmedInput(int frame, uint8_t* out32) const;
 		bool QueryStatus(Uni2NetSessionStatus& out) const;
 		bool ReadReadout(ReadoutState& out) const;
+		bool IsGekkoActive() const { return m_mode == Core::BackendMode::GekkoNet && m_gekko != nullptr; }
 
 	private:
 		struct Stats
@@ -59,11 +68,23 @@ namespace GekkoAddon::Session
 			int pacedFrames = 0;
 		};
 
-		bool IsGekkoActive() const { return m_mode == Core::BackendMode::GekkoNet && m_gekko != nullptr; }
+		struct NegotiationTally
+		{
+			int sent = 0;
+			int refused = 0;
+			int received = 0;
+			uint16_t lastVersion = 0;
+			uint8_t lastKind = 0;
+			uint64_t lastSender = 0;
+			uint64_t lastTarget = 0;
+		};
+
 		int PeerGgpoHandle() const;
 		int GekkoHandleFor(int ggpoHandle) const;
+		int QuerySdrPingMs() const;
+		int CurrentMatchPingMs() const;
 
-		void SendAll(const Domain::Outbox& outbox) const;
+		void SendAll(const Domain::Outbox& outbox);
 		void PumpNegotiation(uint32_t nowMs);
 		bool TickNegotiation();
 		bool ActivateGekkoNet();
@@ -71,6 +92,9 @@ namespace GekkoAddon::Session
 		void ApplyTuning();
 		void PollGekko();
 		bool IsAuthorizedSpectator(uint64_t senderSteamId) const;
+		void SyncSpectatorTuning();
+		void QueuePeerTuningBroadcast();
+		void PumpGgpoChannel(uint32_t nowMs);
 		void PumpSpectators();
 		void UpdateAdaptiveState();
 		void UpdatePhaseAlignment();
@@ -89,6 +113,7 @@ namespace GekkoAddon::Session
 		void RunResimAdvance(const GekkoGameEvent::GekkoEventData::GekkoAdvance& adv);
 		void TrackRollbacks();
 		void LogSummary() const;
+		void LogNegotiation() const;
 
 		static void FallbackToPeer2Peer(HybridSession* self, Core::FallbackReason reason);
 
@@ -142,6 +167,8 @@ namespace GekkoAddon::Session
 
 		Core::BackendMode m_mode = Core::BackendMode::Negotiating;
 		Domain::NegotiationProtocol m_negotiation;
+		NegotiationTally m_negotiationTally;
+		uint32_t m_createdMs = 0;
 		Domain::LinkQuality m_link;
 		Domain::Tuning m_tuning;
 		int m_effectiveDelay = 0;
@@ -160,6 +187,7 @@ namespace GekkoAddon::Session
 		bool m_synchronizing = true;
 		bool m_peerNotified = false;
 		bool m_remoteDisconnected = false;
+		bool m_sawOpponentGgpo = false;
 		int m_processedPollEvents = 0;
 		int m_disconnectFlags = 0;
 
@@ -171,12 +199,19 @@ namespace GekkoAddon::Session
 		Domain::PhaseAligner m_phaseAligner;
 		Domain::AdaptiveTuning m_adaptive;
 		Domain::SpectatorHostStream m_spectators;
+		std::unique_ptr<Domain::VanillaSpectatorRelay> m_vanillaSpectators;
 		mutable Domain::SessionProfile m_profile;
 		Stats m_stats;
 		Core::InputHistory m_history;
 		int m_lastLiveFrame = -1;
+		int8_t m_remoteDelay = -1;
+		int8_t m_remoteRunahead = -1;
+		int m_peerTuningSendsLeft = 0;
+		uint32_t m_lastPeerTuningSendMs = 0;
+		uint32_t m_lastSpectatorPingSyncMs = 0;
 		uint8_t m_spectatorRxBuf[2048] = {};
 		std::vector<Domain::SpectatorHostStream::OutPacket> m_spectatorOut;
+		std::vector<Domain::VanillaSpectatorRelay::OutPacket> m_vanillaOut;
 
 		GekkoGameEvent** m_events = nullptr;
 		int m_eventCount = 0;

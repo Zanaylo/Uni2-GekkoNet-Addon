@@ -18,6 +18,8 @@ namespace GekkoAddon::Session
 		static void Shutdown();
 
 		static bool ReadReadout(ReadoutState& out);
+		static bool HasActiveGekkoSession();
+		static bool HasSpectatorFrames();
 
 		static bool __stdcall QueryNetSession(uintptr_t sessionPtr, Uni2NetSessionStatus* outStatus, void* user);
 		static int __stdcall QueryConfirmedFrame(uintptr_t sessionPtr, void* user);

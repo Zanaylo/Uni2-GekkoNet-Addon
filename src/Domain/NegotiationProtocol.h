@@ -62,11 +62,11 @@ namespace GekkoAddon::Domain
 	class NegotiationProtocol
 	{
 	public:
-		static constexpr uint32_t kHelloIntervalMs = 100;
-		static constexpr uint32_t kPingIntervalMs = 25;
-		static constexpr uint32_t kCommitIntervalMs = 100;
-		static constexpr int kProbeSamples = 8;
-		static constexpr uint32_t kProbeWindowMs = 1000;
+		static constexpr uint32_t kHelloIntervalMs = 50;
+		static constexpr uint32_t kPingIntervalMs = 16;
+		static constexpr uint32_t kCommitIntervalMs = 50;
+		static constexpr int kProbeSamples = 3;
+		static constexpr uint32_t kProbeWindowMs = 500;
 		static constexpr uint32_t kUnknownPeerTimeoutMs = 2000;
 		static constexpr uint32_t kKnownPeerTimeoutMs = 5000;
 		static constexpr uint32_t kMaxPlausibleRttMs = 2000;
@@ -80,6 +80,7 @@ namespace GekkoAddon::Domain
 
 		Core::BackendMode Mode() const { return m_mode; }
 		Core::FallbackReason Reason() const { return m_reason; }
+		bool HeardPeer() const { return m_heardPeer; }
 		uint8_t PeerCaps() const { return m_peerCaps; }
 		LinkQuality LocalLink() const { return m_probe.Measure(); }
 		LinkQuality AgreedLink() const { return WorstOf(m_probe.Measure(), m_peerLink); }
@@ -109,6 +110,8 @@ namespace GekkoAddon::Domain
 		uint32_t m_lastSendAtMs = 0;
 		bool m_sentAny = false;
 		bool m_heardPeer = false;
+		bool m_knownPeer = false;
+		bool m_seededPing = false;
 		bool m_committed = false;
 		bool m_peerCommitted = false;
 		LinkProbe m_probe;

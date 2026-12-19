@@ -195,7 +195,7 @@ namespace GekkoAddon::Session
 
 		const Domain::LinkQuality link = neg.AgreedLink();
 		const Domain::Tuning tuning = Domain::AutoTuning::ForLink(link);
-		const int delay = Domain::AutoTuning::ResolveDelay(m_config.inputDelay, tuning);
+		const int delay = Domain::AutoTuning::ResolveDelay(m_config.inputDelay, tuning, link);
 		const int stride = m_config.saveStride == Core::kAutoSaveStride
 			? Core::kDefaultSaveStride
 			: std::clamp(m_config.saveStride, 1, 4);

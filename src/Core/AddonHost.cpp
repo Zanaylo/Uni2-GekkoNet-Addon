@@ -64,7 +64,7 @@ namespace GekkoAddon::Core
 
 	void AddonHost::ShowToast(bool enabled, int kind, const char* fmt, ...) const
 	{
-		if (!enabled || !m_bound || m_host.showToast == nullptr || fmt == nullptr)
+		if (!enabled || !m_bound || m_host.showToast == nullptr || fmt == nullptr || IsStreamerMode())
 			return;
 
 		char buffer[256] = {};
@@ -174,6 +174,14 @@ namespace GekkoAddon::Core
 		return m_host.configGetString(section, key, fallback, outBuf, outSize);
 	}
 
+	void AddonHost::SetConfigString(const char* section, const char* key, const char* value) const
+	{
+		if (!m_bound || m_host.configSetString == nullptr || section == nullptr || key == nullptr)
+			return;
+
+		m_host.configSetString(section, key, value != nullptr ? value : "");
+	}
+
 	bool AddonHost::CreateHook(void* target, void* detour, void** original, const char* label) const
 	{
 		if (!m_bound || m_host.createHook == nullptr || target == nullptr)
@@ -193,6 +201,11 @@ namespace GekkoAddon::Core
 	bool AddonHost::IsInMatch() const
 	{
 		return m_bound && m_host.isInMatch != nullptr && m_host.isInMatch();
+	}
+
+	bool AddonHost::IsStreamerMode() const
+	{
+		return m_bound && GetConfigInt("Overlay", "StreamerMode", 0) != 0;
 	}
 
 	void AddonHost::RegisterNetSessionProvider(Uni2QueryNetSessionFn cb, void* user) const

@@ -44,7 +44,9 @@ set(GEKKONET_DOMAIN_SOURCES
     src/Domain/RollbackWindow.cpp
     src/Domain/SoundRewind.cpp
     src/Domain/SpectatorStream.cpp
+    src/Domain/SpectatorSyncPolicy.cpp
     src/Domain/StreamingQuantile.cpp
+    src/Domain/VanillaSpectatorRelay.cpp
 )
 
 set(GEKKONET_DLL_SOURCES
@@ -64,7 +66,10 @@ set(GEKKONET_DLL_SOURCES
     src/Session/HybridSession.cpp
     src/Session/HybridSpectatorSession.cpp
     src/Session/SessionBackend.cpp
+    src/Session/VsScreenSync.cpp
     src/Ui/BattleReadout.cpp
+    src/Ui/DelayHud.cpp
+    src/Ui/PresenceBadge.cpp
     GekkoNet.def
     GekkoNet.rc
 )

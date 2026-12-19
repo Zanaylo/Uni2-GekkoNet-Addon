@@ -36,8 +36,16 @@ namespace GekkoAddon::Domain
 		return tuning;
 	}
 
-	int AutoTuning::ResolveDelay(int configuredDelay, const Tuning& tuning)
+	int AutoTuning::ResolveDelay(int configuredDelay, const Tuning& tuning, const LinkQuality& link)
 	{
+		if (configuredDelay == Core::kAutoMax2InputDelay)
+		{
+			if (link.samples > 0 && link.rttMs > kAutoMax2HighRttMs)
+				return kAutoMax2HighDelay;
+
+			return (std::min)(tuning.inputDelay, kAutoMax2Delay);
+		}
+
 		if (configuredDelay < 0)
 			return tuning.inputDelay;
 
@@ -62,9 +70,25 @@ namespace GekkoAddon::Domain
 		return (std::min)({ configuredRunahead, kMaxRunahead, extraNeeded, delayHeadroom });
 	}
 
+	int AutoTuning::ResolveAutoMax2Runahead(const LinkQuality& link, int effectiveDelay)
+	{
+		if (link.samples <= 0)
+			return 0;
+
+		const int extraNeeded = (std::max)(0, OneWayFrames(link) - effectiveDelay);
+		const int delayHeadroom = (std::max)(0, kMaxTotalDelay - effectiveDelay);
+		return (std::min)({ extraNeeded, kAutoMax2MaxRunahead, delayHeadroom });
+	}
+
 	int AutoTuning::ParseDelaySetting(const char* text)
 	{
-		if (text == nullptr || text[0] < '0' || text[0] > '9' || text[1] != '\0')
+		if (text == nullptr)
+			return Core::kAutoInputDelay;
+
+		if (_stricmp(text, "Auto (max 2F)") == 0)
+			return Core::kAutoMax2InputDelay;
+
+		if (text[0] < '0' || text[0] > '9' || text[1] != '\0')
 			return Core::kAutoInputDelay;
 
 		const int value = text[0] - '0';

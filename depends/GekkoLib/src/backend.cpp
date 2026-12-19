@@ -221,11 +221,9 @@ void Gekko::MessageSystem::HandleData(GekkoNetAdapter* host, GekkoNetResult** da
 
             // Drop untrusted datagrams from non-session peers before deserialization.
             if (IsKnownPeer(addr)) {
-                if (res->recv_time_us > 0) {
-                    for (auto& peer : remotes) {
-                        if (peer->address.Equals(addr)) {
-                            peer->last_recv_time_us = res->recv_time_us;
-                        }
+                for (auto& peer : remotes) {
+                    if (peer->address.Equals(addr)) {
+                        peer->last_recv_time_us = res->recv_time_us > 0 ? res->recv_time_us : 0;
                     }
                 }
                 _bin_buffer.clear();
@@ -1016,12 +1014,22 @@ void Gekko::MessageSystem::OnSyncRequest(NetAddress& addr, NetPacket& pkt)
         }
 
         for (auto& player : *current) {
-            if (player->address.Equals(addr) && player->GetStatus() == Initiating) {
+            if (!player->address.Equals(addr)) {
+                continue;
+            }
+
+            if (player->GetStatus() == Initiating) {
                 player->session_magic = body->rng_data;
                 if (player->sync_num == 0) {
                     player->stats.last_sent_sync_message = now;
                     should_send++;
                 }
+            }
+            else if (player->GetStatus() == Connected &&
+                player->session_magic == body->rng_data &&
+                now >= player->stats.last_sent_sync_message + NetStats::SYNC_MSG_DELAY) {
+                player->stats.last_sent_sync_message = now;
+                should_send++;
             }
         }
     }
@@ -1076,7 +1084,6 @@ void Gekko::MessageSystem::OnSyncResponse(NetAddress& addr, NetPacket& pkt)
                     player->sync_num,
                     NUM_TO_SYNC
                 );
-                continue;
             }
 
             if (player->sync_num >= NUM_TO_SYNC) {
@@ -1269,6 +1276,14 @@ void Gekko::MessageSystem::OnNetworkHealth(NetAddress& addr, NetPacket& pkt)
         return;
     }
 
+    auto frame_dwell_ms = [&](i64 recv_time_us) -> u64 {
+        if (!_has_external_clock || recv_time_us <= 0 || _external_clock_us <= recv_time_us) {
+            return 0;
+        }
+        const i64 dwell_us = std::min<i64>(_external_clock_us - recv_time_us, 50000);
+        return (u64)(dwell_us / 1000);
+    };
+
     // ok if its not a returned packet then update it and send it back to its specifc peer.
     if (!body->received) {
         // find the sender in remotes or spectators
@@ -1306,7 +1321,7 @@ void Gekko::MessageSystem::OnNetworkHealth(NetAddress& addr, NetPacket& pkt)
         message->pkt.header.type = NetworkHealth;
 
         NetworkHealthMsg new_body = {};
-        new_body.send_time = body->send_time;
+        new_body.send_time = body->send_time + frame_dwell_ms(player->last_recv_time_us);
         new_body.received = true;
 
         message->pkt.body = new_body;
@@ -1324,7 +1339,6 @@ void Gekko::MessageSystem::OnNetworkHealth(NetAddress& addr, NetPacket& pkt)
         return;
     }
 
-    const u16 rtt_ms = (u16)delta;
     std::vector<std::unique_ptr<Player>>* current = &remotes;
 
     for (u32 i = 0; i < 2; i++)
@@ -1335,7 +1349,9 @@ void Gekko::MessageSystem::OnNetworkHealth(NetAddress& addr, NetPacket& pkt)
 
         for (auto& actor : *current) {
             if (addr.Equals(actor->address)) {
-                actor->stats.AddRTT(rtt_ms);
+                const u64 dwell = frame_dwell_ms(actor->last_recv_time_us);
+                const u64 rtt_ms = delta > dwell ? (delta - dwell) : 1;
+                actor->stats.AddRTT((u16)rtt_ms);
             }
         }
     }

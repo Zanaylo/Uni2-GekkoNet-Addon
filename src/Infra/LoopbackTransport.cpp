@@ -1,5 +1,7 @@
 #include "Infra/LoopbackTransport.h"
 
+#include "Infra/Clock.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -7,20 +9,6 @@
 namespace
 {
 	thread_local GekkoAddon::Infra::LoopbackTransport* g_adapterTransport = nullptr;
-
-	int64_t QpcUs()
-	{
-		static const int64_t freq = []
-		{
-			LARGE_INTEGER f = {};
-			QueryPerformanceFrequency(&f);
-			return f.QuadPart > 0 ? f.QuadPart : 1;
-		}();
-
-		LARGE_INTEGER now = {};
-		QueryPerformanceCounter(&now);
-		return (now.QuadPart * 1000000LL) / freq;
-	}
 }
 
 namespace GekkoAddon::Infra
@@ -101,7 +89,7 @@ namespace GekkoAddon::Infra
 
 	int64_t LoopbackTransport::NowUs() const
 	{
-		return QpcUs();
+		return Clock::NowUs();
 	}
 
 	uint64_t LoopbackTransport::NextRng()

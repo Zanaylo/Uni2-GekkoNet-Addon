@@ -10,6 +10,7 @@ namespace GekkoAddon::Infra
 		static constexpr int kGekkoChannel = 0x474C;
 		static constexpr int kSpectatorChannel = 0x474D;
 		static constexpr int kNegotiationChannel = 0x474B;
+		static constexpr int kPresenceChannel = 0x474E;
 		static constexpr int kGgpoChannel = 1;
 
 		struct ReceivedMessage

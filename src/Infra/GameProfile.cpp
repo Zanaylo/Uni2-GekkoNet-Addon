@@ -11,6 +11,7 @@ namespace GekkoAddon::Infra
 		"uni2",
 		"uni2_gekkonet",
 		"uni2im",
+		"RoomPropertyKey_OwnerId",
 		GgpoWire::LegacyP2P,
 		false,
 		GameOffsets::kPeer2PeerAllocationBytes,
@@ -18,7 +19,8 @@ namespace GekkoAddon::Infra
 		{
 			GameOffsets::kDescRemoteSteamLow,
 			GameOffsets::kDescSpectatorSteamLow,
-			GameOffsets::kDescSpectatorCount
+			GameOffsets::kDescSpectatorCount,
+			GameOffsets::kSessionDescriptionSize
 		}
 	};
 
@@ -27,6 +29,7 @@ namespace GekkoAddon::Infra
 		"mbtl",
 		"mbtl_gekkonet",
 		"mbtlim",
+		"MD09",
 		GgpoWire::NetworkingMessages,
 		true,
 		MbtlOffsets::kPeer2PeerAllocationBytes,
@@ -34,7 +37,8 @@ namespace GekkoAddon::Infra
 		{
 			MbtlOffsets::kDescRemoteSteamId,
 			MbtlOffsets::kDescSpectatorSteamId,
-			MbtlOffsets::kDescSpectatorCount
+			MbtlOffsets::kDescSpectatorCount,
+			MbtlOffsets::kSessionDescriptionSize
 		}
 	};
 

@@ -27,7 +27,14 @@ namespace GekkoAddon::Infra
 		bool SendSpectator(uint64_t targetSteamId, const void* data, int length) override;
 		bool ReceiveSpectator(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender) override;
 
+		bool SendGgpo(uint64_t targetSteamId, const void* data, int length) override;
+		bool ReceiveGgpo(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender) override;
+
 		int QueryMeasuredPingMs() const override;
+		int QueryPeerPingMs(uint64_t peerSteamId);
+		bool SendPresence(uint64_t peerSteamId, const void* data, int length);
+		bool ReceivePresence(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender,
+			int64_t& outRecvUs);
 		int64_t NowUs() const override;
 		void QueryPathStats(uint32_t& outPrimaryWins, uint32_t& outSecondaryWins,
 			uint32_t& outDuplicates) const override;

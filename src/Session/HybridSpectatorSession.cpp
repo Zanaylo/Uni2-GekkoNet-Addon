@@ -1,7 +1,10 @@
 #include "Session/HybridSpectatorSession.h"
 
+#include "Domain/SpectatorSyncPolicy.h"
 #include "Infra/Clock.h"
+#include "Infra/GameMemory.h"
 #include "Session/GekkoHelpers.h"
+#include "Session/HybridSession.h"
 
 #include <algorithm>
 #include <cstring>
@@ -10,14 +13,35 @@ namespace
 {
 	constexpr uint32_t kJoinRetryMs = 250;
 	constexpr uint32_t kDefaultHostTimeoutMs = 15000;
-	// Stay well below UNI2's 900-frame (15 s) scene-15 sync timeout (0x4452CD), which sets
-	// the fatal room-error byte [0x02157E99] = 1 and tears down the room.
-	constexpr uint32_t kInitialAcceptTimeoutMs = 8000;
-	constexpr uint32_t kInitialSyncTimeoutMs = 12000;
+	constexpr uint32_t kWinDemoLeaveGraceMs = 3000;
 	constexpr uint32_t kAbortGraceMs = 1000;
 	constexpr int kHostHandle = 1;
 	constexpr int kMaxSpectatorPacketsPerPoll = 32;
 	constexpr int kMaxConsecutivePresentSkips = 3;
+	constexpr int kMaxTurboFramesPerTick = 48;
+	constexpr int64_t kMaxTurboBudgetUs = 10000;
+
+	bool MatchesAdvanceFramePrologue(const GekkoAddon::Core::AddonHost& host, uintptr_t targetAddr,
+		uintptr_t pollGuardRva)
+	{
+		static constexpr uint8_t kHead[7] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x2C, 0xA1 };
+		static constexpr uint8_t kMid[7] = { 0x33, 0xC5, 0x89, 0x45, 0xF8, 0x80, 0x3D };
+		uint8_t bytes[23] = {};
+		const uintptr_t pollGuardAddr = host.RvaToAddress(pollGuardRva);
+		if (targetAddr == 0 || pollGuardAddr == 0 || !host.ReadMemory(bytes, targetAddr, sizeof(bytes)))
+			return false;
+
+		if (std::memcmp(bytes, kHead, sizeof(kHead)) != 0 ||
+			std::memcmp(bytes + 11, kMid, sizeof(kMid)) != 0 ||
+			bytes[22] != 0x00)
+		{
+			return false;
+		}
+
+		uint32_t encodedGuard = 0;
+		std::memcpy(&encodedGuard, bytes + 18, sizeof(encodedGuard));
+		return encodedGuard == static_cast<uint32_t>(pollGuardAddr);
+	}
 }
 
 namespace GekkoAddon::Session
@@ -69,7 +93,9 @@ namespace GekkoAddon::Session
 		, m_localSteamId(ctx.localSteamId)
 		, m_hostSteamId(ctx.remoteSteamId)
 		, m_createdMs(Infra::Clock::NowMs())
+		, m_syncWaitStartMs(m_createdMs)
 	{
+		std::memcpy(m_description, ctx.description, sizeof(m_description));
 		m_buffer.Reset(m_localSteamId);
 		m_deps->transport->SetPeer(m_hostSteamId);
 		m_deps->transport->DrainSessionChannels();
@@ -80,6 +106,18 @@ namespace GekkoAddon::Session
 		// Do not register SetCatchUp here: FrameStepper loops kFnFrameUpdate below SyncInput, which
 		// burns CPU without consuming extra netplay frames. FrameWaitSkip drives real fast-forward.
 		m_deps->host->SetPresentSkip(&HybridSpectatorSession::PresentSkipPredicate, this);
+		if (m_deps->game.profile == &Infra::kUni2Profile)
+		{
+			const uintptr_t advanceAddr = m_deps->host->RvaToAddress(Infra::GameOffsets::kFnAdvanceBattleFrame);
+			if (MatchesAdvanceFramePrologue(*m_deps->host, advanceAddr, Infra::GameOffsets::kGgpoPollGuard))
+				m_fnAdvanceFrame = reinterpret_cast<AdvanceBattleFrameFn>(advanceAddr);
+		}
+		else if (m_deps->game.profile == &Infra::kMbtlProfile)
+		{
+			const uintptr_t advanceAddr = m_deps->host->RvaToAddress(Infra::MbtlOffsets::kFnAdvanceBattleFrame);
+			if (MatchesAdvanceFramePrologue(*m_deps->host, advanceAddr, Infra::MbtlOffsets::kGgpoPollGuard))
+				m_fnAdvanceFrame = reinterpret_cast<AdvanceBattleFrameFn>(advanceAddr);
+		}
 		m_deps->registry->SetActiveSpectator(this);
 
 		m_deps->host->Log(UNI2_LOG_INFO, "GekkoNet: spectating host %llu",
@@ -112,7 +150,7 @@ namespace GekkoAddon::Session
 		out.spectators = 1;
 		out.synchronizing = m_synchronizing;
 		out.isSpectator = true;
-		out.localFramesBehind = m_buffer.BufferedFrames();
+		out.localFramesBehind = m_buffer.CatchUpReportFrames();
 		out.pingMs = (std::max)(0, m_deps->transport->QueryMeasuredPingMs());
 
 		if (m_hostDisconnected)
@@ -125,6 +163,25 @@ namespace GekkoAddon::Session
 		return true;
 	}
 
+	bool HybridSpectatorSession::ReadReadout(ReadoutState& out) const
+	{
+		if (!m_config.showReadout || m_synchronizing)
+			return false;
+
+		const Domain::SpectatorMatchTuning& tuning = m_buffer.MatchTuning();
+		if (!tuning.HasAny())
+			return false;
+
+		out = {};
+		out.isSpectator = true;
+		out.p1Delay = tuning.p1Delay;
+		out.p1Runahead = tuning.p1Runahead;
+		out.p2Delay = tuning.p2Delay;
+		out.p2Runahead = tuning.p2Runahead;
+		out.matchPingMs = tuning.pingMs;
+		return true;
+	}
+
 	void HybridSpectatorSession::SendControl(Domain::SpectatorPacketKind kind, int frame) const
 	{
 		if (m_hostSteamId == 0)
@@ -134,7 +191,7 @@ namespace GekkoAddon::Session
 		m_deps->transport->SendSpectator(m_hostSteamId, &hdr, static_cast<int>(sizeof(hdr)));
 	}
 
-	void HybridSpectatorSession::PollSpectator()
+	bool HybridSpectatorSession::PollSpectator()
 	{
 		const uint32_t now = Infra::Clock::NowMs();
 
@@ -166,27 +223,27 @@ namespace GekkoAddon::Session
 		{
 			if (!m_hostDisconnected && now - m_abortStartedMs >= kAbortGraceMs)
 				MarkDisconnected(m_abortReason);
-			return;
-		}
-
-		if (m_synchronizing && m_buffer.ReadyToPlay())
-			MarkRunning();
-
-		if (m_buffer.HostLeft())
-		{
-			if (m_synchronizing)
-				BeginAbortBeforeSync("host ended match");
-			else if (m_buffer.BufferedFrames() == 0)
-				MarkDisconnected("host ended match");
-			return;
+			return true;
 		}
 
 		if (m_synchronizing)
+			return StepSync(now);
+
+		if (m_buffer.HostLeft())
 		{
-			const uint32_t syncTimeoutMs = m_buffer.HostAccepted() ? kInitialSyncTimeoutMs : kInitialAcceptTimeoutMs;
-			if (now - m_createdMs >= syncTimeoutMs)
-				BeginAbortBeforeSync("host unavailable before sync");
-			return;
+			if (m_buffer.BufferedFrames() == 0)
+			{
+				// Host tears down its session on win-demo rematch slightly before the room rematch packet arrives.
+				if (IsOnWinDemoScreen())
+				{
+					if (m_hostLeftMs == 0)
+						m_hostLeftMs = now;
+					if (now - m_hostLeftMs < kWinDemoLeaveGraceMs)
+						return true;
+				}
+				MarkDisconnected("host ended match");
+			}
+			return true;
 		}
 
 		const uint32_t timeoutMs = m_disconnectTimeout > 0
@@ -197,6 +254,81 @@ namespace GekkoAddon::Session
 		{
 			MarkDisconnected("host timed out");
 		}
+
+		return true;
+	}
+
+	bool HybridSpectatorSession::IsWaitingOnVsScreen() const
+	{
+		const bool isMbtl = m_deps->game.profile == &Infra::kMbtlProfile;
+		const uintptr_t sceneRva = isMbtl ? Infra::MbtlOffsets::kSceneId : Infra::GameOffsets::kSceneId;
+		const int32_t sceneBattleStart = isMbtl
+			? Infra::MbtlOffsets::kSceneBattleStart
+			: Infra::GameOffsets::kSceneBattleStart;
+		const uintptr_t stateRva = isMbtl
+			? Infra::MbtlOffsets::kBattleStartState
+			: Infra::GameOffsets::kBattleStartState;
+
+		return static_cast<int32_t>(m_deps->host->ReadDwordRva(sceneRva)) == sceneBattleStart &&
+			static_cast<int32_t>(m_deps->host->ReadDwordRva(stateRva)) < Infra::GameOffsets::kBattleStartSync;
+	}
+
+	bool HybridSpectatorSession::IsOnWinDemoScreen() const
+	{
+		const bool isMbtl = m_deps->game.profile == &Infra::kMbtlProfile;
+		const uintptr_t sceneRva = isMbtl ? Infra::MbtlOffsets::kSceneId : Infra::GameOffsets::kSceneId;
+		const int32_t sceneWinDemo = isMbtl
+			? Infra::MbtlOffsets::kSceneWinDemo
+			: Infra::GameOffsets::kSceneWinDemo;
+		return static_cast<int32_t>(m_deps->host->ReadDwordRva(sceneRva)) == sceneWinDemo;
+	}
+
+	bool HybridSpectatorSession::StepSync(uint32_t nowMs)
+	{
+		if (m_buffer.HostAccepted() && IsWaitingOnVsScreen())
+			m_syncWaitStartMs = nowMs;
+
+		Domain::SpectatorSyncState state;
+		state.readyToPlay = m_buffer.ReadyToPlay();
+		state.hostAccepted = m_buffer.HostAccepted();
+		state.hostLeft = m_buffer.HostLeft();
+		state.hostOnGgpo = !state.hostAccepted && m_deps->transport->HasGgpoTraffic();
+		state.elapsedMs = state.hostAccepted ? (nowMs - m_syncWaitStartMs) : (nowMs - m_createdMs);
+
+		switch (Domain::SpectatorSyncPolicy::Next(state))
+		{
+		case Domain::SpectatorSyncAction::Play:
+			MarkRunning();
+			return true;
+
+		case Domain::SpectatorSyncAction::UseGameBackend:
+			return false;
+
+		case Domain::SpectatorSyncAction::Abort:
+			BeginAbortBeforeSync(state.hostLeft ? "host ended match" : "host unavailable before sync");
+			return true;
+
+		default:
+			return true;
+		}
+	}
+
+	void HybridSpectatorSession::ReturnToGameBackend(HybridSpectatorSession* self)
+	{
+		const SessionDependencies* const deps = self->m_deps;
+		uint8_t description[Core::kMaxDescriptionBytes] = {};
+		std::memcpy(description, self->m_description, sizeof(description));
+
+		deps->host->Log(UNI2_LOG_INFO, "GekkoNet: host %llu is on GGPO, spectating through the game",
+			static_cast<unsigned long long>(self->m_hostSteamId));
+
+		self->~HybridSpectatorSession();
+		deps->fnOperatorDelete(self, deps->game.profile->spectatorAllocationBytes);
+		deps->host->WriteValue(deps->game.ggpoSession, uintptr_t{ 0 });
+
+		// Both games' spectator start (MBTL 0x18b700, UNI2 1.43 0x1c1d50) read nothing from the holder but this pointer.
+		void* holder = description;
+		deps->origStartSession(&holder, nullptr);
 	}
 
 	void HybridSpectatorSession::MarkRunning()
@@ -274,7 +406,10 @@ namespace GekkoAddon::Session
 
 	int __fastcall HybridSpectatorSession::ThunkDoPoll(void* raw, void*, int, int)
 	{
-		static_cast<HybridSpectatorSession*>(raw)->PollSpectator();
+		auto* const self = static_cast<HybridSpectatorSession*>(raw);
+		if (!self->PollSpectator())
+			ReturnToGameBackend(self);
+
 		return Infra::kGgpoOk;
 	}
 
@@ -333,8 +468,73 @@ namespace GekkoAddon::Session
 		return Infra::kGgpoOk;
 	}
 
-	int __fastcall HybridSpectatorSession::ThunkIncrementFrame(void*, void*)
+	bool HybridSpectatorSession::CanRunTurboStep() const
 	{
+		const bool isMbtl = m_deps->game.profile == &Infra::kMbtlProfile;
+		const uintptr_t sceneRva = isMbtl ? Infra::MbtlOffsets::kSceneId : Infra::GameOffsets::kSceneId;
+		const int32_t sceneBattle = isMbtl ? Infra::MbtlOffsets::kSceneBattle : Infra::GameOffsets::kSceneBattle;
+		const uintptr_t initFlagRva = isMbtl
+			? Infra::MbtlOffsets::kBattleStartInitFlag
+			: Infra::GameOffsets::kBattleStartInitFlag;
+		const uintptr_t introSkipRva = isMbtl
+			? Infra::MbtlOffsets::kIntroSkipFlag
+			: Infra::GameOffsets::kIntroSkipFlag;
+
+		if (static_cast<int32_t>(m_deps->host->ReadDwordRva(sceneRva)) != sceneBattle ||
+			m_deps->host->ReadDwordRva(initFlagRva) != 0)
+		{
+			return false;
+		}
+
+		uint8_t introSkip = 0;
+		return m_deps->host->ReadValue(m_deps->host->RvaToAddress(introSkipRva), introSkip) &&
+			introSkip == 0;
+	}
+
+	void HybridSpectatorSession::RunTurboCatchUp()
+	{
+		if (m_inTurboAdvance || m_fnAdvanceFrame == nullptr || m_synchronizing || m_hostDisconnected ||
+			!m_buffer.ShouldCatchUp())
+		{
+			return;
+		}
+
+		m_inTurboAdvance = true;
+		const int64_t startUs = m_deps->transport->NowUs();
+		int steps = 0;
+
+		while (steps < kMaxTurboFramesPerTick &&
+			m_buffer.BufferedFrames() > Domain::SpectatorViewerBuffer::kCatchUpStopBuffer &&
+			CanRunTurboStep())
+		{
+			if (steps > 0 && (steps & 15) == 0)
+				PollSpectator();
+
+			if (m_hostDisconnected ||
+				m_buffer.BufferedFrames() <= Domain::SpectatorViewerBuffer::kCatchUpStopBuffer)
+			{
+				break;
+			}
+
+			const int nextFrame = Infra::GameMemory::ReadNetplayFrame(*m_deps->host, m_deps->game) + 1;
+			m_deps->host->WriteValue(m_deps->game.netplayFrame, static_cast<int32_t>(nextFrame));
+			m_fnAdvanceFrame(0);
+			++steps;
+
+			if (m_deps->transport->NowUs() - startUs >= kMaxTurboBudgetUs)
+				break;
+		}
+
+		m_inTurboAdvance = false;
+		if (steps > 0)
+			PollSpectator();
+	}
+
+	int __fastcall HybridSpectatorSession::ThunkIncrementFrame(void* raw, void*)
+	{
+		auto* const self = static_cast<HybridSpectatorSession*>(raw);
+		if (self != nullptr)
+			self->RunTurboCatchUp();
 		return Infra::kGgpoOk;
 	}
 

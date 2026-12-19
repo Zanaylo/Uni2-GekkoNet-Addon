@@ -32,6 +32,9 @@ namespace GekkoAddon::Infra
 		virtual bool SendSpectator(uint64_t, const void*, int) { return false; }
 		virtual bool ReceiveSpectator(void*, uint32_t, uint32_t&, uint64_t&) { return false; }
 
+		virtual bool SendGgpo(uint64_t, const void*, int) { return false; }
+		virtual bool ReceiveGgpo(void*, uint32_t, uint32_t&, uint64_t&) { return false; }
+
 		virtual int QueryMeasuredPingMs() const { return -1; }
 		virtual int64_t NowUs() const = 0;
 		virtual void QueryPathStats(uint32_t& outPrimaryWins, uint32_t& outSecondaryWins,

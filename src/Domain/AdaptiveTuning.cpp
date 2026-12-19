@@ -5,7 +5,7 @@
 
 namespace GekkoAddon::Domain
 {
-	void AdaptiveTuning::Reset(int initialDelay, int initialWindow, bool autoDelayEnabled)
+	void AdaptiveTuning::Reset(int initialDelay, int initialWindow, bool autoDelayEnabled, bool autoMax2)
 	{
 		m_p50.Reset();
 		m_p99.Reset();
@@ -13,6 +13,7 @@ namespace GekkoAddon::Domain
 		m_currentWindow = std::clamp(initialWindow, AutoTuning::kMinWindow, AutoTuning::kMaxWindow);
 		m_stallFloorBonus = 0;
 		m_autoDelay = autoDelayEnabled;
+		m_autoMax2 = autoMax2;
 		m_lastRoundIndex = -1;
 		m_samples = 0;
 	}
@@ -63,13 +64,29 @@ namespace GekkoAddon::Domain
 		const double effectiveOneWay = p50OneWay + (jitterMs * 0.25) / AutoTuning::kFrameMs;
 		const double idealDelay = effectiveOneWay - static_cast<double>(AutoTuning::kRollbackBudgetFrames);
 
-		if (idealDelay > static_cast<double>(m_currentDelay) + kDelayHysteresisFrames)
+		int maxAutoDelay = AutoTuning::kMaxAutoDelay;
+		if (m_autoMax2)
 		{
-			m_currentDelay = std::clamp(m_currentDelay + 1, AutoTuning::kMinDelay, AutoTuning::kMaxAutoDelay);
+			const double threshold = static_cast<double>(AutoTuning::kAutoMax2HighRttMs);
+			if (m_p50.Value() > threshold + kAutoMax2RttHysteresisMs)
+				maxAutoDelay = AutoTuning::kAutoMax2HighDelay;
+			else if (m_currentDelay > AutoTuning::kAutoMax2Delay && m_p50.Value() >= threshold - kAutoMax2RttHysteresisMs)
+				maxAutoDelay = AutoTuning::kAutoMax2HighDelay;
+			else
+				maxAutoDelay = AutoTuning::kAutoMax2Delay;
+		}
+
+		if (m_currentDelay > maxAutoDelay)
+		{
+			m_currentDelay = maxAutoDelay;
+		}
+		else if (idealDelay > static_cast<double>(m_currentDelay) + kDelayHysteresisFrames)
+		{
+			m_currentDelay = std::clamp(m_currentDelay + 1, AutoTuning::kMinDelay, maxAutoDelay);
 		}
 		else if (idealDelay < static_cast<double>(m_currentDelay) - (1.0 + kDelayHysteresisFrames))
 		{
-			m_currentDelay = std::clamp(m_currentDelay - 1, AutoTuning::kMinDelay, AutoTuning::kMaxAutoDelay);
+			m_currentDelay = std::clamp(m_currentDelay - 1, AutoTuning::kMinDelay, maxAutoDelay);
 		}
 
 		m_currentWindow = RecommendedWindow(m_currentDelay);

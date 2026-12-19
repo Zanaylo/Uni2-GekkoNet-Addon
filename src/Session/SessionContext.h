@@ -26,6 +26,9 @@ namespace GekkoAddon::Session
 		uint64_t lobbyId = 0;
 		uint64_t spectatorSteamIds[Core::kMaxRoomSpectators] = {};
 		int spectatorCount = 0;
+		uint64_t vanillaSpectatorSteamIds[Core::kMaxRoomSpectators] = {};
+		int vanillaSpectatorCount = 0;
+		uint8_t description[Core::kMaxDescriptionBytes] = {};
 		Domain::LobbyPeerKnowledge lobbyKnowledge = Domain::LobbyPeerKnowledge::Unknown;
 		Core::Config config;
 	};
@@ -102,6 +105,7 @@ namespace GekkoAddon::Session
 		SessionRegistry* registry = nullptr;
 		Infra::GameBinding game;
 
+		Infra::StartSessionFn origStartSession = nullptr;
 		Infra::Peer2PeerCtorFn origPeer2PeerCtor = nullptr;
 		Infra::OperatorDeleteSizedFn fnOperatorDelete = nullptr;
 		Infra::SerializeBattleStateFn fnSerializeState = nullptr;

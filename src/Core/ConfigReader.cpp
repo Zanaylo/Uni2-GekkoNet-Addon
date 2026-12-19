@@ -80,7 +80,10 @@ namespace GekkoAddon::Core::ConfigReader
 			config.inputDelay = Domain::AutoTuning::ParseDelaySetting(text);
 
 		if (host.GetConfigString(kConfigSection, kKeyRunahead, kDefaultRunaheadChoice, text, sizeof(text)))
+		{
+			config.runaheadAuto = _stricmp(text, kAutoChoice) == 0;
 			config.runahead = Domain::AutoTuning::ParseRunaheadSetting(text);
+		}
 
 		if (host.GetConfigString(kConfigSection, kKeyTransportMode, kDefaultTransportChoice, text, sizeof(text)))
 			config.transportMode = ParseTransport(text);

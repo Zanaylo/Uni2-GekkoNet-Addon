@@ -13,6 +13,8 @@
 
 namespace GekkoAddon::Session
 {
+	struct ReadoutState;
+
 	class HybridSpectatorSession
 	{
 	public:
@@ -26,15 +28,26 @@ namespace GekkoAddon::Session
 		~HybridSpectatorSession();
 
 		bool QueryStatus(Uni2NetSessionStatus& out) const;
+		bool ReadReadout(ReadoutState& out) const;
+		bool HasFramesFromHost() const { return m_buffer.ContiguousFrame() >= 0; }
 		int PlayFrame() const { return m_buffer.PlayFrame(); }
 		int BufferedFrames() const { return m_buffer.BufferedFrames(); }
 
 	private:
+		using AdvanceBattleFrameFn = bool (__cdecl*)(int);
+
 		void SendControl(Domain::SpectatorPacketKind kind, int frame) const;
-		void PollSpectator();
+		bool PollSpectator();
+		bool StepSync(uint32_t nowMs);
+		bool IsWaitingOnVsScreen() const;
+		bool IsOnWinDemoScreen() const;
+		bool CanRunTurboStep() const;
+		void RunTurboCatchUp();
 		void MarkRunning();
 		void BeginAbortBeforeSync(const char* reason);
 		void MarkDisconnected(const char* reason);
+
+		static void ReturnToGameBackend(HybridSpectatorSession* self);
 
 		static bool __stdcall PresentSkipPredicate(void* user);
 
@@ -77,12 +90,17 @@ namespace GekkoAddon::Session
 		const char* m_abortReason = nullptr;
 		int m_disconnectTimeout = 8000;
 		uint32_t m_createdMs = 0;
+		uint32_t m_syncWaitStartMs = 0;
 		uint32_t m_lastJoinReqMs = 0;
 		uint32_t m_lastPacketMs = 0;
+		uint32_t m_hostLeftMs = 0;
 		uint32_t m_abortStartedMs = 0;
 		int m_playedFrames = 0;
 		int m_skippedPresents = 0;
+		AdvanceBattleFrameFn m_fnAdvanceFrame = nullptr;
+		bool m_inTurboAdvance = false;
 		uint8_t m_rxBuf[2048] = {};
+		uint8_t m_description[Core::kMaxDescriptionBytes] = {};
 	};
 
 	static_assert(offsetof(HybridSpectatorSession, m_vtable) == 0,

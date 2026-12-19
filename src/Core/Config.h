@@ -24,14 +24,16 @@ namespace GekkoAddon::Core
 	constexpr uint32_t kProtocolVersion = 3;
 	constexpr uint32_t kWireMagic = 0x544E4B47u;
 
-	constexpr int kMaxGgpoPlayers = 4;
 	constexpr int kMaxRoomSpectators = 7;
+	constexpr int kMaxGgpoPlayers = 2 + kMaxRoomSpectators;
+	constexpr size_t kMaxDescriptionBytes = 0x280;
 	constexpr size_t kInputBytesPerPlayer = 16;
 	constexpr size_t kTotalInputBytes = 32;
 	// The game's own save_game_state hands the same serializer a 0x100000 buffer and never bounds it.
 	constexpr uint32_t kStateBufferBytes = 0x100000;
 
 	constexpr int kAutoInputDelay = -1;
+	constexpr int kAutoMax2InputDelay = -2;
 	constexpr int kDefaultRunahead = 2;
 	constexpr int kAutoSaveStride = 0;
 	constexpr int kDefaultSaveStride = 3;
@@ -56,6 +58,7 @@ namespace GekkoAddon::Core
 		bool enabled = true;
 		int inputDelay = kAutoInputDelay;
 		int runahead = kDefaultRunahead;
+		bool runaheadAuto = true;
 		int saveStride = kDefaultSaveStride;
 		TransportMode transportMode = TransportMode::Dual;
 		bool phaseAlign = true;

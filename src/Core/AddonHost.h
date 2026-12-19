@@ -52,11 +52,13 @@ namespace GekkoAddon::Core
 		int GetConfigInt(const char* section, const char* key, int fallback) const;
 		bool GetConfigString(const char* section, const char* key, const char* fallback, char* outBuf,
 			size_t outSize) const;
+		void SetConfigString(const char* section, const char* key, const char* value) const;
 
 		bool CreateHook(void* target, void* detour, void** original, const char* label) const;
 		void SetHookEnabled(void* target, bool enabled) const;
 
 		bool IsInMatch() const;
+		bool IsStreamerMode() const;
 
 		void RegisterNetSessionProvider(Uni2QueryNetSessionFn cb, void* user) const;
 		void RegisterConfirmedInputProvider(Uni2GetConfirmedFrameFn getConfirmed, Uni2ReadConfirmedInputFn readInput,

@@ -41,6 +41,8 @@ namespace GekkoAddon::Infra
 		static uint64_t ReadLobbyId(const Core::AddonHost& host, const GameBinding& game);
 		static bool ReadSessionDescription(const Core::AddonHost& host, const GameBinding& game, void* holder,
 			SessionDescription& outDesc);
+		static bool CopySessionDescription(const Core::AddonHost& host, const GameBinding& game, void* holder,
+			uint8_t (&out)[Core::kMaxDescriptionBytes]);
 		static void* ReadGgpoSession(const Core::AddonHost& host, const GameBinding& game);
 		static int ReadNetplayFrame(const Core::AddonHost& host, const GameBinding& game);
 		static void CountSavedFrame(const Core::AddonHost& host, const GameBinding& game);

@@ -1,11 +1,12 @@
 #include "Session/SessionBackend.h"
 
 #include "Core/ConfigReader.h"
-#include "Domain/NegotiationProtocol.h"
 #include "Infra/GameMemory.h"
 #include "Infra/GameOffsets.h"
+#include "Infra/SteamTransport.h"
 #include "Session/HybridSpectatorSession.h"
 #include "Session/SessionContext.h"
+#include "Session/VsScreenSync.h"
 #ifdef GEKKONET_ENABLE_LOOPBACK
 #include "Infra/LoopbackTransport.h"
 #include "Session/LoopbackLauncher.h"
@@ -31,45 +32,15 @@ namespace
 	GekkoAddon::Session::LoopbackLauncher g_loopbackLauncher;
 #endif
 
-	GekkoAddon::Infra::StartSessionFn g_origStartSession = nullptr;
+	using IntroSkipHoldFn = void (__cdecl*)();
+
 	void* g_startSessionTarget = nullptr;
 	void* g_peer2PeerCtorTarget = nullptr;
+	void* g_introSkipHoldTarget = nullptr;
+	IntroSkipHoldFn g_origIntroSkipHold = nullptr;
 
 	bool g_presenceEnabled = true;
 	uint32_t g_presenceReadMs = 0;
-
-	void DeclineRoomWithSpectators(const GekkoAddon::Core::Config& config, uint64_t localSteamId,
-		uint64_t remoteSteamId)
-	{
-		g_deps.transport->SetPeer(remoteSteamId);
-		g_deps.transport->SendNegotiation(
-			GekkoAddon::Domain::NegotiationProtocol::MakeDecline(localSteamId, remoteSteamId));
-		g_deps.transport->SetPeer(0);
-
-		g_deps.host->Log(UNI2_LOG_INFO, "GekkoNet: room has a vanilla spectator, using GGPO");
-		g_deps.host->ShowToast(config.showToast, UNI2_TOAST_INFO, "Using GGPO: %s",
-			GekkoAddon::Core::FallbackReasonText(GekkoAddon::Core::FallbackReason::RoomSpectators));
-	}
-
-	bool AllRoomSpectatorsHaveGekkoNet(uint64_t lobbyId, const GekkoAddon::Infra::SessionDescription& desc)
-	{
-		if (desc.spectatorCount <= 0)
-			return true;
-
-		if (desc.validSpectatorIds < desc.spectatorCount)
-			return false;
-
-		for (int i = 0; i < desc.validSpectatorIds; ++i)
-		{
-			if (g_deps.transport->QueryLobbyPeer(lobbyId, desc.spectatorSteamIds[i]) !=
-				GekkoAddon::Domain::LobbyPeerKnowledge::HasGekkoNet)
-			{
-				return false;
-			}
-		}
-
-		return true;
-	}
 
 #ifdef GEKKONET_ENABLE_LOOPBACK
 	void StopLoopbackTransport()
@@ -129,13 +100,15 @@ namespace
 
 #ifdef GEKKONET_ENABLE_LOOPBACK
 		const bool loopbackActive = config.loopbackMode != GekkoAddon::Core::LoopbackMode::Off;
-		const uint64_t localSteamId = loopbackActive
+		uint64_t localSteamId = loopbackActive
 			? GekkoAddon::Infra::LoopbackTransport::kLocalFakeId
 			: g_deps.host->GetLocalSteamId();
 #else
 		const bool loopbackActive = false;
-		const uint64_t localSteamId = g_deps.host->GetLocalSteamId();
+		uint64_t localSteamId = g_deps.host->GetLocalSteamId();
 #endif
+		if (!loopbackActive && localSteamId == 0)
+			localSteamId = GekkoAddon::Infra::SteamTransport::Instance().QueryLocalSteamId();
 		const uint64_t lobbyId = GekkoAddon::Infra::GameMemory::ReadLobbyId(*g_deps.host, g_deps.game);
 
 		if (desc.IsOnlineSpectator())
@@ -151,6 +124,12 @@ namespace
 #endif
 			if (hostKnowledge != GekkoAddon::Domain::LobbyPeerKnowledge::HasGekkoNet)
 				return;
+
+			if (!GekkoAddon::Infra::GameMemory::CopySessionDescription(*g_deps.host, g_deps.game, holder,
+				g_pending.description))
+			{
+				return;
+			}
 
 			g_pending.spectatorArmed = true;
 			g_pending.localSteamId = localSteamId;
@@ -169,12 +148,6 @@ namespace
 
 		if (!desc.IsOnlinePlayer())
 			return;
-
-		if (!loopbackActive && desc.spectatorCount > 0 && !AllRoomSpectatorsHaveGekkoNet(lobbyId, desc))
-		{
-			DeclineRoomWithSpectators(config, localSteamId, desc.remoteSteamId);
-			return;
-		}
 
 #ifdef GEKKONET_ENABLE_LOOPBACK
 		const uint64_t remoteSteamId = loopbackActive
@@ -203,9 +176,19 @@ namespace
 		g_pending.lobbyId = lobbyId;
 		g_pending.lobbyKnowledge = knowledge;
 		g_pending.config = config;
-		g_pending.spectatorCount = desc.validSpectatorIds;
+		g_pending.spectatorCount = 0;
+		g_pending.vanillaSpectatorCount = 0;
 		for (int i = 0; i < desc.validSpectatorIds; ++i)
-			g_pending.spectatorSteamIds[i] = desc.spectatorSteamIds[i];
+		{
+			const uint64_t specId = desc.spectatorSteamIds[i];
+			const bool hasGekko = loopbackActive ||
+				g_deps.transport->QueryLobbyPeer(lobbyId, specId) ==
+					GekkoAddon::Domain::LobbyPeerKnowledge::HasGekkoNet;
+			if (hasGekko)
+				g_pending.spectatorSteamIds[g_pending.spectatorCount++] = specId;
+			else
+				g_pending.vanillaSpectatorSteamIds[g_pending.vanillaSpectatorCount++] = specId;
+		}
 	}
 
 	void ReplaceSpectatorSessionInPlace(const GekkoAddon::Session::PendingSessionContext& ctx)
@@ -239,7 +222,7 @@ namespace
 	{
 		g_pending = {};
 		PreparePendingSession(holder);
-		g_origStartSession(holder, edx);
+		g_deps.origStartSession(holder, edx);
 
 		if (g_pending.spectatorArmed)
 		{
@@ -267,8 +250,68 @@ namespace
 			g_deps, *callbacks, game, localPort, numPlayers, inputSize, ctx);
 	}
 
+	bool HasActiveGekkoSession()
+	{
+		GekkoAddon::Session::SharedLock lock(g_registry);
+		const GekkoAddon::Session::HybridSession* const active = g_registry.Active();
+		return (active != nullptr && active->IsGekkoActive()) || g_registry.ActiveSpectator() != nullptr;
+	}
+
+	bool MatchesIntroSkipHoldPrologue(const GekkoAddon::Core::AddonHost& host, uintptr_t targetAddr)
+	{
+		static constexpr uint8_t kHead[11] = {
+			0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x08, 0x80, 0x3D
+		};
+		uint8_t bytes[16] = {};
+		const uintptr_t armedAddr = host.RvaToAddress(GekkoAddon::Infra::GameOffsets::kIntroSkipHoldArmed);
+		if (targetAddr == 0 || armedAddr == 0 || !host.ReadMemory(bytes, targetAddr, sizeof(bytes)))
+			return false;
+
+		if (std::memcmp(bytes, kHead, sizeof(kHead)) != 0 || bytes[15] != 0x00)
+			return false;
+
+		uint32_t encodedAddr = 0;
+		std::memcpy(&encodedAddr, bytes + sizeof(kHead), sizeof(encodedAddr));
+		return encodedAddr == static_cast<uint32_t>(armedAddr);
+	}
+
+	// UNI2 pads online intro-skip fast-forward to a 0.5s black screen; runahead re-triggers it (runahead + 1) times.
+	void __cdecl HookedIntroSkipHold()
+	{
+		if (g_deps.host != nullptr && HasActiveGekkoSession())
+		{
+			const uint8_t zero = 0;
+			g_deps.host->WriteValue(
+				g_deps.host->RvaToAddress(GekkoAddon::Infra::GameOffsets::kIntroSkipHoldArmed), zero);
+			g_deps.host->WriteValue(
+				g_deps.host->RvaToAddress(GekkoAddon::Infra::GameOffsets::kIntroSkipHoldActive), zero);
+			return;
+		}
+
+		if (g_origIntroSkipHold != nullptr)
+			g_origIntroSkipHold();
+	}
+
+	void InstallIntroSkipHoldHook(const GekkoAddon::Core::AddonHost& host, const GekkoAddon::Infra::GameBinding& game)
+	{
+		if (game.profile != &GekkoAddon::Infra::kUni2Profile)
+			return;
+
+		const uintptr_t targetAddr = host.RvaToAddress(GekkoAddon::Infra::GameOffsets::kFnIntroSkipHold);
+		if (!MatchesIntroSkipHoldPrologue(host, targetAddr))
+			return;
+
+		void* const target = reinterpret_cast<void*>(targetAddr);
+		if (host.CreateHook(target, reinterpret_cast<void*>(&HookedIntroSkipHold),
+			reinterpret_cast<void**>(&g_origIntroSkipHold), "GekkoNet::IntroSkipHold"))
+		{
+			g_introSkipHoldTarget = target;
+		}
+	}
+
 	void DisableHooks()
 	{
+		g_deps.host->SetHookEnabled(g_introSkipHoldTarget, false);
 		g_deps.host->SetHookEnabled(g_peer2PeerCtorTarget, false);
 		g_deps.host->SetHookEnabled(g_startSessionTarget, false);
 	}
@@ -305,7 +348,7 @@ namespace GekkoAddon::Session
 		transport.UseGame(*game.profile);
 
 		if (!host.CreateHook(g_startSessionTarget, reinterpret_cast<void*>(&HookedStartSession),
-			reinterpret_cast<void**>(&g_origStartSession), "GekkoNet::StartSession"))
+			reinterpret_cast<void**>(&g_deps.origStartSession), "GekkoNet::StartSession"))
 		{
 			host.Log(UNI2_LOG_ERROR, "GekkoNet: failed to hook StartSessionFromDescription");
 			return false;
@@ -322,6 +365,8 @@ namespace GekkoAddon::Session
 		host.RegisterNetSessionProvider(&SessionBackend::QueryNetSession, nullptr);
 		host.RegisterConfirmedInputProvider(&SessionBackend::QueryConfirmedFrame,
 			&SessionBackend::ReadConfirmedInput, nullptr);
+		InstallIntroSkipHoldHook(host, g_deps.game);
+		VsScreenSync::Initialize(host, g_deps.game);
 #ifdef GEKKONET_ENABLE_LOOPBACK
 		if (game.profile == &Infra::kUni2Profile)
 			g_loopbackLauncher.Initialize(host, g_deps.game, &StopLoopbackTransport);
@@ -346,6 +391,7 @@ namespace GekkoAddon::Session
 
 		g_deps.transport->PublishLobbyPresence(
 			Infra::GameMemory::ReadLobbyId(*g_deps.host, g_deps.game), g_presenceEnabled);
+		VsScreenSync::OnFrame(*g_deps.host, g_deps.game, g_presenceEnabled);
 #ifdef GEKKONET_ENABLE_LOOPBACK
 		g_loopbackLauncher.OnFrame();
 #endif
@@ -353,6 +399,7 @@ namespace GekkoAddon::Session
 
 	void SessionBackend::Shutdown()
 	{
+		VsScreenSync::Shutdown();
 #ifdef GEKKONET_ENABLE_LOOPBACK
 		g_loopbackLauncher.Shutdown();
 		StopLoopbackTransport();
@@ -376,16 +423,35 @@ namespace GekkoAddon::Session
 		g_deps = {};
 		g_primaryTransport = nullptr;
 		g_pending = {};
-		g_origStartSession = nullptr;
 		g_startSessionTarget = nullptr;
 		g_peer2PeerCtorTarget = nullptr;
+		g_introSkipHoldTarget = nullptr;
+		g_origIntroSkipHold = nullptr;
 	}
 
 	bool SessionBackend::ReadReadout(ReadoutState& out)
 	{
 		SharedLock lock(g_registry);
 		HybridSession* const active = g_registry.Active();
-		return active != nullptr && active->ReadReadout(out);
+		if (active != nullptr)
+			return active->ReadReadout(out);
+
+		HybridSpectatorSession* const spectator = g_registry.ActiveSpectator();
+		return spectator != nullptr && spectator->ReadReadout(out);
+	}
+
+	bool SessionBackend::HasActiveGekkoSession()
+	{
+		SharedLock lock(g_registry);
+		const HybridSession* const active = g_registry.Active();
+		return active != nullptr && active->IsGekkoActive();
+	}
+
+	bool SessionBackend::HasSpectatorFrames()
+	{
+		SharedLock lock(g_registry);
+		const HybridSpectatorSession* const spectator = g_registry.ActiveSpectator();
+		return spectator != nullptr && spectator->HasFramesFromHost();
 	}
 
 	bool __stdcall SessionBackend::QueryNetSession(uintptr_t sessionPtr, Uni2NetSessionStatus* outStatus, void*)

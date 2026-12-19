@@ -139,9 +139,101 @@ namespace GekkoAddon::Infra
 		return SteamTransport::Instance().ReceiveSpectator(buffer, capacity, outSize, outSender);
 	}
 
+	bool DualPathTransport::SendGgpo(uint64_t targetSteamId, const void* data, int length)
+	{
+		if (m_ggpoWire == GgpoWire::NetworkingMessages)
+		{
+			return length > 0 && m_sdr.IsReady() &&
+				m_sdr.Send(targetSteamId, data, static_cast<uint32_t>(length), SteamMessagesTransport::kGgpoChannel);
+		}
+
+		return SteamTransport::Instance().SendGgpo(targetSteamId, data, length);
+	}
+
+	bool DualPathTransport::ReceiveGgpo(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender)
+	{
+		if (buffer == nullptr || capacity == 0)
+			return false;
+
+		if (m_ggpoWire == GgpoWire::NetworkingMessages)
+		{
+			if (!m_sdr.IsReady())
+				return false;
+
+			SteamMessagesTransport::ReceivedMessage msg = {};
+			if (m_sdr.Receive(SteamMessagesTransport::kGgpoChannel, &msg, 1) > 0 && msg.size <= capacity)
+			{
+				memcpy(buffer, msg.payload, msg.size);
+				outSize = msg.size;
+				outSender = msg.senderSteamId;
+				return true;
+			}
+			return false;
+		}
+
+		return SteamTransport::Instance().ReceiveGgpo(buffer, capacity, outSize, outSender);
+	}
+
 	int DualPathTransport::QueryMeasuredPingMs() const
 	{
 		return m_sdr.IsReady() ? m_sdr.QueryPingMs(m_peer) : -1;
+	}
+
+	int DualPathTransport::QueryPeerPingMs(uint64_t peerSteamId)
+	{
+		if (!m_ready && !Initialize())
+			return -1;
+
+		return m_sdr.IsReady() ? m_sdr.QueryPingMs(peerSteamId) : -1;
+	}
+
+	bool DualPathTransport::SendPresence(uint64_t peerSteamId, const void* data, int length)
+	{
+		if (peerSteamId == 0 || data == nullptr || length <= 0 || (!m_ready && !Initialize()))
+			return false;
+
+		// Dual-send opens the SDR session in the lobby while keeping older legacy-only peers reachable.
+		const bool sdrOk = m_sdr.IsReady() &&
+			m_sdr.Send(peerSteamId, data, static_cast<uint32_t>(length), SteamMessagesTransport::kPresenceChannel);
+		const bool legacyOk = SteamTransport::Instance().SendChannel(
+			peerSteamId, data, length, SteamTransport::kPresenceChannel);
+		return sdrOk || legacyOk;
+	}
+
+	bool DualPathTransport::ReceivePresence(void* buffer, uint32_t capacity, uint32_t& outSize, uint64_t& outSender,
+		int64_t& outRecvUs)
+	{
+		outSize = 0;
+		outSender = 0;
+		outRecvUs = 0;
+		if (buffer == nullptr || capacity == 0 || (!m_ready && !Initialize()))
+			return false;
+
+		if (m_sdr.IsReady())
+		{
+			SteamMessagesTransport::ReceivedMessage msg = {};
+			if (m_sdr.Receive(SteamMessagesTransport::kPresenceChannel, &msg, 1) > 0 && msg.size <= capacity)
+			{
+				memcpy(buffer, msg.payload, msg.size);
+				outSize = msg.size;
+				outSender = msg.senderSteamId;
+				outRecvUs = msg.recvTimeUs;
+				return true;
+			}
+		}
+
+		bool usable = false;
+		for (int n = 0; n < 8; ++n)
+		{
+			if (!SteamTransport::Instance().PopChannel(buffer, capacity, outSize, outSender, usable,
+				SteamTransport::kPresenceChannel))
+			{
+				return false;
+			}
+			if (usable)
+				return true;
+		}
+		return false;
 	}
 
 	int64_t DualPathTransport::NowUs() const
